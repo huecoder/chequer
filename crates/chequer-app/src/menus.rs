@@ -27,11 +27,14 @@ use chequer_core::text::{TextAlign, TextSmoothing};
 use crate::view::{ZOOM_MAX, ZOOM_MIN};
 use crate::widgets::{DragSpec, ICON_BUTTON_SIZE, choice_combo, combo_box, drag_value, glyph_button, icon_button, icon_button_sized, labeled, paint_cross, plain_slider, search_combo, separator, stepped_index, text_button, wheel_over, wheel_while};
 
-const TAB_SIZE: f32 = 52.0;
+pub(crate) const TAB_SIZE_MIN: f32 = 52.0;
+const TAB_SIZE_MAX: f32 = 160.0;
+const TAB_THUMB_INSET: f32 = 14.0;
+const TAB_GRIP_HEIGHT: f32 = 6.0;
+const TAB_THUMB_STEP: f32 = 16.0;
 const LEFT_COLUMN_WIDTH: f32 = 430.0;
 const MIN_TAB_STRIP_WIDTH: f32 = 160.0;
 const TAB_GAP: f32 = 3.0;
-const TAB_THUMB: f32 = 38.0;
 const TAB_CLOSE_SIZE: f32 = 16.0;
 const TAB_ARROW_ZONE: f32 = 16.0;
 const TAB_ARROW_COLUMNS: usize = 4;
@@ -53,6 +56,10 @@ const PICK_MIX_COMBO_WIDTH: f32 = 140.0;
 const PICK_ALPHA_COMBO_WIDTH: f32 = 170.0;
 const ZOOM_SLIDER_WIDTH: f32 = 130.0;
 
+pub(crate) fn tab_size_from_saved(saved: Option<f32>) -> f32 {
+    saved.filter(|size| *size >= TAB_SIZE_MIN).map_or(TAB_SIZE_MIN, |size| size.min(TAB_SIZE_MAX))
+}
+
 impl App {
     pub(crate) fn show_top_bars(&mut self, ui: &mut Ui, ctx: &Context) {
         let frame = egui::Frame::NONE.fill(skin::theme().chrome).inner_margin(TAB_BAR_MARGIN.frame_margin());
@@ -64,12 +71,12 @@ impl App {
                 ui.vertical(|ui| {
                     self.menu_bar(ui, ctx);
                     self.actions_bar(ui, ctx);
-                    let row = vec2(ui.available_width(), TAB_SIZE);
+                    let row = vec2(ui.available_width(), self.tab_size);
                     ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| self.tab_row(ui, ctx, toggles_width));
                 });
                 return;
             }
-            let row = vec2(ui.available_width(), TAB_SIZE);
+            let row = vec2(ui.available_width(), self.tab_size);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(LEFT_COLUMN_WIDTH);
@@ -99,7 +106,8 @@ impl App {
 
     fn tab_row(&mut self, ui: &mut Ui, ctx: &Context, toggles_width: f32) {
         let strip_width = (ui.available_width() - toggles_width - 2.0 * ui.spacing().item_spacing.x).max(0.0);
-        ui.allocate_ui_with_layout(vec2(strip_width, TAB_SIZE), Layout::left_to_right(Align::Center), |ui| self.tab_strip(ui, ctx));
+        let strip = ui.allocate_ui_with_layout(vec2(strip_width, self.tab_size), Layout::left_to_right(Align::Center), |ui| self.tab_strip(ui, ctx));
+        self.tab_resize_grip(ui, strip.response.rect);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.window_toggles(ui, ctx));
     }
 
@@ -260,6 +268,7 @@ impl App {
         self.menu_item(ui, ctx, Command::Save, Some(Icon::Save), t(Text::Save), "Ctrl+S", true);
         self.menu_item(ui, ctx, Command::SaveAs, Some(Icon::Save), t(Text::SaveAs), "Ctrl+Shift+S", true);
         self.menu_item(ui, ctx, Command::SaveAll, Some(Icon::SaveAll), t(Text::SaveAll), "Ctrl+Alt+S", true);
+        self.menu_item(ui, ctx, Command::ExportAnimation, None, t(Text::ExportAnimation), "", self.tab().doc.frame_count() > 1);
         ui.separator();
         if cfg!(target_os = "android") {
             self.menu_item(ui, ctx, Command::Share, None, t(Text::Share), "", true);
@@ -414,17 +423,35 @@ impl App {
         });
     }
 
+    fn tab_resize_grip(&mut self, ui: &mut Ui, strip: Rect) {
+        let grip = Rect::from_min_max(pos2(strip.min.x, strip.max.y - TAB_GRIP_HEIGHT), strip.max);
+        let response = ui.interact(grip, ui.scope_id().with("tab-grip"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        if response.dragged() {
+            self.tab_size = (self.tab_size + response.drag_delta().y).clamp(TAB_SIZE_MIN, TAB_SIZE_MAX);
+        }
+        if response.double_clicked() {
+            self.tab_size = TAB_SIZE_MIN;
+        }
+        if response.hovered() || response.dragged() {
+            let center = pos2(grip.center().x, grip.center().y);
+            ui.painter().rect_filled(Rect::from_center_size(center, vec2(TAB_GRIP_HEIGHT * 6.0, 2.0)), 1.0, skin::theme().ink_dim);
+        }
+    }
+
     fn tab_strip(&mut self, ui: &mut Ui, ctx: &Context) {
+        let tab_size = self.tab_size;
+        let thumb_side = (tab_size / TAB_THUMB_STEP).ceil() as u32 * TAB_THUMB_STEP as u32;
+        let thumb_max = tab_size - TAB_THUMB_INSET;
         let mut switch_to = None;
         let mut close = None;
-        let motion = self.tab_slot.and_then(|slot| slot.extent(ctx, TAB_SIZE + TAB_GAP).map(|extent| (slot, extent)));
+        let motion = self.tab_slot.and_then(|slot| slot.extent(ctx, tab_size + TAB_GAP).map(|extent| (slot, extent)));
         if motion.is_none() {
             self.tab_slot = None;
         }
         let closing = motion
             .filter(|(slot, _)| slot.slide == Slide::Out)
             .and_then(|_| self.closed_tabs.last_mut())
-            .map(|tab| (tab.tab_thumbnail(ctx), vec2(tab.doc.width() as f32, tab.doc.height() as f32)));
+            .map(|tab| (tab.tab_thumbnail(ctx, thumb_side), vec2(tab.doc.width() as f32, tab.doc.height() as f32)));
         let skin = self.skin.clone();
         let strip_id = ui.scope_id().with("tab-strip");
         let arrow_step = ui.data_mut(|data| data.remove_temp::<f32>(strip_id)).unwrap_or(0.0);
@@ -442,12 +469,12 @@ impl App {
                 ui.scroll_with_delta(vec2(arrow_step, 0.0));
             }
             for index in 0..self.tabs.len() {
-                closing_gap(ui, &skin, motion, closing, index);
+                closing_gap(ui, &skin, motion, closing, index, tab_size, thumb_max);
                 let active = index == self.active;
-                let thumb = self.tabs[index].tab_thumbnail(ctx);
+                let thumb = self.tabs[index].tab_thumbnail(ctx, thumb_side);
                 let opening_width = motion.filter(|(slot, _)| slot.slide == Slide::In && slot.index == index).map(|(_, extent)| extent - TAB_GAP);
-                let (slot_rect, response) = ui.allocate_exact_size(vec2(opening_width.unwrap_or(TAB_SIZE).clamp(0.0, TAB_SIZE), TAB_SIZE), Sense::click());
-                let rect = Rect::from_min_size(slot_rect.right_top() - vec2(TAB_SIZE, 0.0), vec2(TAB_SIZE, TAB_SIZE));
+                let (slot_rect, response) = ui.allocate_exact_size(vec2(opening_width.unwrap_or(tab_size).clamp(0.0, tab_size), tab_size), Sense::click());
+                let rect = Rect::from_min_size(slot_rect.right_top() - vec2(tab_size, 0.0), vec2(tab_size, tab_size));
                 if active && follow_active {
                     ui.scroll_to_rect(slot_rect.expand2(vec2(TAB_ARROW_ZONE, 0.0)), None);
                 }
@@ -458,7 +485,7 @@ impl App {
                 let hovered = response.contains_pointer() || close_response.contains_pointer();
                 let fill = if active { skin::theme().button_on } else if hovered { skin::theme().button_hover } else { skin::theme().button };
                 self.skin.paint_plate(ui.painter(), rect, &Plate::button(fill, if active { Bevel::Sunken } else { Bevel::Raised }));
-                paint_tab_thumbnail(ui, &self.skin, rect, thumb, vec2(self.tabs[index].doc.width() as f32, self.tabs[index].doc.height() as f32));
+                paint_tab_thumbnail(ui, &self.skin, rect, thumb, vec2(self.tabs[index].doc.width() as f32, self.tabs[index].doc.height() as f32), thumb_max);
                 if self.tabs[index].is_modified() {
                     skin::text_at(ui.painter(), rect.left_top() + vec2(6.0, 5.0), Align2::LEFT_TOP, "*", Font::Body, skin::theme().ink);
                 }
@@ -487,10 +514,10 @@ impl App {
                 });
                 ui.set_clip_rect(outer_clip);
             }
-            closing_gap(ui, &skin, motion, closing, self.tabs.len());
+            closing_gap(ui, &skin, motion, closing, self.tabs.len(), tab_size, thumb_max);
         }));
         let scroll = scroll.with_fx(ui, skin::theme().chrome);
-        if let Some(step) = tab_strip_arrows(ui, strip_id, &scroll) {
+        if let Some(step) = tab_strip_arrows(ui, strip_id, &scroll, tab_size) {
             ui.data_mut(|data| data.insert_temp(strip_id, step));
             ctx.request_repaint();
         }
@@ -563,8 +590,10 @@ impl App {
         if tool.is_shape_tool() {
             self.fill_style_combo(ui);
         }
-        if tool == Tool::MovePixels {
+        if matches!(tool, Tool::MovePixels | Tool::MoveSelection) {
             self.move_method_combo(ui);
+        }
+        if tool == Tool::MovePixels {
             self.float_mode_combo(ui);
         }
         if matches!(tool, Tool::MovePixels | Tool::MoveSelection | Tool::RectSelect | Tool::EllipseSelect) {
@@ -585,8 +614,8 @@ impl App {
         if tool == Tool::Pencil {
             ui.checkbox(&mut self.options.pixel_perfect, t(Text::OptPixelPerfect));
         }
-        if matches!(tool, Tool::Brush | Tool::Pencil) {
-            ui.checkbox(&mut self.options.smooth_path, t(Text::OptSmoothPath));
+        if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::CloneStamp) {
+            ui.checkbox(self.options.smooth_for_mut(tool), t(Text::OptSmoothPath));
         }
         if matches!(tool, Tool::Brush | Tool::CloneStamp | Tool::Pencil | Tool::Bucket | Tool::Gradient | Tool::Line | Tool::Shapes) {
             self.blend_combo(ui);
@@ -673,7 +702,8 @@ impl App {
         ui.label(t(Text::OptWidth));
         let skin = self.skin.clone();
         let spec = DragSpec { speed: 0.1, max_decimals: Some(2), ..DragSpec::default() };
-        drag_value(ui, &skin, &mut self.options.size, BRUSH_SIZE_MIN..=BRUSH_SIZE_MAX, AUTO_SIZE, &spec);
+        let tool = self.tool;
+        drag_value(ui, &skin, self.options.size_for_mut(tool), BRUSH_SIZE_MIN..=BRUSH_SIZE_MAX, AUTO_SIZE, &spec);
     }
 
     fn shape_kind_combo(&mut self, ui: &mut Ui) {
@@ -887,28 +917,29 @@ fn shape_label(kind: ShapeKind) -> Text {
     }
 }
 
-fn paint_tab_thumbnail(ui: &mut Ui, skin: &skin::Skin, tab: Rect, thumb: egui::TextureId, doc_size: egui::Vec2) {
-    let scale = TAB_THUMB / doc_size.max_elem().max(1.0);
-    let image_rect = Rect::from_center_size(tab.center(), (doc_size * scale.clamp(0.0, 1.0)).max(vec2(1.0, 1.0)));
+fn paint_tab_thumbnail(ui: &mut Ui, skin: &skin::Skin, tab: Rect, thumb: egui::TextureId, doc_size: egui::Vec2, thumb_max: f32) {
+    let fit = thumb_max / doc_size.max_elem().max(1.0);
+    let scale = if fit >= 1.0 { fit.floor() } else { fit };
+    let image_rect = Rect::from_center_size(tab.center(), (doc_size * scale).max(vec2(1.0, 1.0)));
     skin.paint_checker(&ui.painter().with_clip_rect(image_rect), image_rect, image_rect.min);
     ui.painter().image(thumb, image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
     ui.painter().rect_stroke(image_rect, 0.0, egui::Stroke::new(1.0, skin::theme().line), egui::StrokeKind::Outside);
 }
 
-fn closing_gap(ui: &mut Ui, skin: &skin::Skin, motion: Option<(Slot, f32)>, closing: Option<(egui::TextureId, egui::Vec2)>, index: usize) {
+fn closing_gap(ui: &mut Ui, skin: &skin::Skin, motion: Option<(Slot, f32)>, closing: Option<(egui::TextureId, egui::Vec2)>, index: usize, tab_size: f32, thumb_max: f32) {
     let gap = motion.filter(|(slot, _)| slot.slide == Slide::Out && slot.index == index).map(|(_, extent)| extent - TAB_GAP);
     let Some(width) = gap.filter(|width| *width >= 0.0) else {
         return;
     };
-    let (slot_rect, _) = ui.allocate_exact_size(vec2(width, TAB_SIZE), Sense::hover());
+    let (slot_rect, _) = ui.allocate_exact_size(vec2(width, tab_size), Sense::hover());
     let Some((thumb, doc_size)) = closing else {
         return;
     };
-    let rect = Rect::from_min_size(slot_rect.right_top() - vec2(TAB_SIZE, 0.0), vec2(TAB_SIZE, TAB_SIZE));
+    let rect = Rect::from_min_size(slot_rect.right_top() - vec2(tab_size, 0.0), vec2(tab_size, tab_size));
     let outer_clip = ui.clip_rect();
     ui.set_clip_rect(outer_clip.intersect(slot_rect));
     skin.paint_plate(ui.painter(), rect, &Plate::button(skin::theme().button, Bevel::Raised));
-    paint_tab_thumbnail(ui, skin, rect, thumb, doc_size);
+    paint_tab_thumbnail(ui, skin, rect, thumb, doc_size, thumb_max);
     ui.set_clip_rect(outer_clip);
 }
 
@@ -937,11 +968,11 @@ fn shape_count(ui: &mut Ui, skin: &skin::Skin, label: Text, value: &mut u32) {
     }
 }
 
-fn tab_strip_arrows<R>(ui: &mut Ui, strip_id: egui::Id, scroll: &ScrollAreaOutput<R>) -> Option<f32> {
+fn tab_strip_arrows<R>(ui: &mut Ui, strip_id: egui::Id, scroll: &ScrollAreaOutput<R>, tab_size: f32) -> Option<f32> {
     let area = scroll.inner_rect;
     let offset = scroll.state.clamped_offset().x;
     let hidden_after = (scroll.content_size.x - area.width()).max(0.0) - offset;
-    let step = (TAB_SIZE + TAB_GAP) * TAB_ARROW_STEP_TABS;
+    let step = (tab_size + TAB_GAP) * TAB_ARROW_STEP_TABS;
     let mut requested = None;
     for (side, visible, delta) in [(-1.0, offset > TAB_SCROLL_EDGE, step), (1.0, hidden_after > TAB_SCROLL_EDGE, -step)] {
         if !visible {

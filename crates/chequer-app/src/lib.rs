@@ -25,6 +25,8 @@ mod config;
 pub mod command_registry;
 mod dialogs;
 mod effect_texts;
+mod export_dialog;
+mod update;
 mod input_clock;
 mod metrics;
 #[cfg(target_os = "android")]
@@ -41,6 +43,8 @@ mod formula;
 mod handles;
 mod i18n;
 mod icons;
+#[cfg(not(target_os = "android"))]
+mod instance;
 mod live;
 mod menus;
 mod palette;
@@ -67,7 +71,29 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+static GPU_SIDE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(chequer_core::document::LARGE_SIDE);
+
+pub(crate) fn side_limit() -> u32 {
+    GPU_SIDE_LIMIT.load(std::sync::atomic::Ordering::Relaxed).min(chequer_core::document::MAX_SIDE)
+}
+
+fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut configuration = eframe::egui_wgpu::WgpuConfiguration { surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY, ..Default::default() };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut configuration.wgpu_setup {
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            let wanted = adapter.limits().max_texture_dimension_2d.min(chequer_core::document::MAX_SIDE);
+            descriptor.required_limits.max_texture_dimension_2d = descriptor.required_limits.max_texture_dimension_2d.max(wanted);
+            descriptor
+        });
+    }
+    configuration
+}
+
 const WINDOW_TITLE: &str = "Chequer";
+#[cfg(not(target_os = "android"))]
+const PANIC_DIALOG_TITLE: &str = "Chequer crashed";
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 760.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [800.0, 500.0];
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icon/chequer-256.png");
@@ -78,15 +104,23 @@ fn window_icon() -> egui::IconData {
 }
 
 fn run(files: Vec<PathBuf>, extra: impl FnOnce(&mut eframe::NativeOptions)) -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_app_id("chequer")
+        .with_icon(window_icon())
+        .with_inner_size(INITIAL_WINDOW_SIZE)
+        .with_min_inner_size(MIN_WINDOW_SIZE);
+    if !cfg!(target_os = "android") {
+        if let Some(saved) = config::load_window() {
+            viewport = viewport
+                .with_inner_size([saved.size[0].max(MIN_WINDOW_SIZE[0]), saved.size[1].max(MIN_WINDOW_SIZE[1])])
+                .with_maximized(saved.maximized);
+        }
+    }
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(WINDOW_TITLE)
-            .with_app_id("chequer")
-            .with_icon(window_icon())
-            .with_inner_size(INITIAL_WINDOW_SIZE)
-            .with_min_inner_size(MIN_WINDOW_SIZE),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration { surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY, ..Default::default() },
+        wgpu_options: wgpu_configuration(),
         ..Default::default()
     };
     extra(&mut options);
@@ -94,13 +128,25 @@ fn run(files: Vec<PathBuf>, extra: impl FnOnce(&mut eframe::NativeOptions)) -> e
 }
 
 pub fn run_desktop() -> eframe::Result {
-    run(std::env::args().skip(1).map(PathBuf::from).collect(), |_| {})
+    let files: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    #[cfg(not(target_os = "android"))]
+    if instance::forward_or_claim(&files) {
+        return Ok(());
+    }
+    run(files, |_| {})
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn show_startup_error(error: &eframe::Error) {
     i18n::set_lang(config::load_lang());
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(i18n::t(i18n::Text::StartupFailed)).set_description(error.to_string()).show();
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn show_panics_in_dialog() {
+    std::panic::set_hook(Box::new(|info| {
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(PANIC_DIALOG_TITLE).set_description(info.to_string()).show();
+    }));
 }
 
 #[cfg(target_os = "android")]

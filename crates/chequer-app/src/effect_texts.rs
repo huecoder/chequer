@@ -22,6 +22,7 @@ pub const EFFECT_TEXTS: &[TextEntry] = &[
     TextEntry::new("effect.tile_reflection", "Отражение плиток", "Tile Reflection"),
     TextEntry::new("effect.twist", "Скручивание", "Twist"),
     TextEntry::new("effect.drop_shadow", "Тень", "Drop Shadow"),
+    TextEntry::new("effect.center_content", "Центрирование", "Center Content"),
     TextEntry::new("effect.bokeh_blur", "Размытие боке", "Bokeh Blur"),
     TextEntry::new("effect.fragment_blur", "Фрагмент", "Fragment Blur"),
     TextEntry::new("effect.gaussian_blur", "Размытие по Гауссу", "Gaussian Blur"),

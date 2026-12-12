@@ -229,23 +229,48 @@ impl App {
         }
     }
 
+    /// After a fresh selection, switch to the tool chosen in settings; `origin` is the select tool to come back to.
     pub(crate) fn enter_move_mode(&mut self, origin: Tool) {
-        if self.tab().doc.selection().is_some() {
+        if let Some(next) = self.settings.after_select.tool().filter(|_| self.tab().doc.selection().is_some()) {
             self.auto_move_origin = Some(origin);
-            self.tool = Tool::MovePixels;
+            self.tool = next;
         }
     }
 
+    /// Returns to the select tool once the auto-picked move tool has nothing left to move.
     pub(crate) fn sync_auto_tool(&mut self) {
         let Some(origin) = self.auto_move_origin else {
             return;
         };
-        if self.tool != Tool::MovePixels {
+        if !self.tool.is_move_tool() {
             self.auto_move_origin = None;
         } else if self.tab().doc.selection().is_none() && matches!(self.tab().gesture, Gesture::None) {
             self.tool = origin;
             self.auto_move_origin = None;
         }
+    }
+
+    /// A click outside the selection with a Move tool drops the selection; after an auto-switch it starts a new one.
+    pub(crate) fn click_outside_selection(&mut self, canvas: Rect, pos: Pos2, button: PointerButton, mods: Modifiers) -> bool {
+        let reach = |gizmo: &Gizmo| if gizmo.rotatable { ROTATE_ZONE_WIDTH } else { HANDLE_REACH };
+        let outside = self.selection_gizmo(canvas).is_some_and(|gizmo| gizmo.distance_outside(pos) > reach(&gizmo));
+        if !outside || !matches!(self.tool, Tool::MovePixels | Tool::MoveSelection) {
+            return false;
+        }
+        self.flush_pending();
+        let tab = self.tab_mut();
+        tab.doc.deselect();
+        tab.sel_origin = None;
+        if let Some(origin) = self.auto_move_origin.take() {
+            self.tool = origin;
+            let image_pos = self.tab().view.screen_to_image(canvas, pos);
+            if origin == Tool::Lasso {
+                self.begin_lasso(image_pos, button, mods);
+            } else {
+                self.begin_marquee(image_pos, button, mods);
+            }
+        }
+        true
     }
 
     pub(crate) fn begin_move_selection(&mut self, image_pos: FPoint) {
@@ -285,14 +310,16 @@ impl App {
         let tab = self.tab();
         let selection = tab.doc.selection()?;
         let to_screen = |p: FPoint| tab.view.image_to_screen(canvas, p.x, p.y);
-        if self.tool == Tool::MovePixels && self.options.move_method == MoveMethod::Perspective {
-            let (quad, pivot) = match tab.doc.floating() {
+        if matches!(self.tool, Tool::MovePixels | Tool::MoveSelection) && self.options.move_method == MoveMethod::Perspective {
+            let moves_pixels = self.tool == Tool::MovePixels;
+            let (quad, pivot) = match tab.doc.floating().filter(|_| moves_pixels) {
                 Some(floating) => (warp_start(floating), floating.pivot()),
                 None => (Quad::from_placement(&Placement::from_bounds(selection.bounds())), chequer_core::document::CENTER_PIVOT),
             };
             let corners = quad.corners.map(|c| to_screen(c));
             let frame = ScreenBox::from_rect(Rect::from_points(&corners));
-            return Some(Gizmo { frame, pivot: Some(to_screen(quad.point(pivot.0, pivot.1))), rotatable: true, corners: Some(corners) });
+            let pivot = moves_pixels.then(|| to_screen(quad.point(pivot.0, pivot.1)));
+            return Some(Gizmo { frame, pivot, rotatable: moves_pixels, corners: Some(corners) });
         }
         if self.tool == Tool::MovePixels {
             let (placement, pivot) = match tab.doc.floating() {
@@ -340,7 +367,7 @@ impl App {
             Gesture::ScalePixels { handle, .. } => return Some(GizmoCursor::System(handle.cursor(angle))),
             Gesture::ResizeSelection { handle, .. } => return Some(GizmoCursor::System(handle.cursor(0.0))),
             Gesture::RotatePixels { .. } | Gesture::RotateWarp { .. } => return Some(GizmoCursor::Rotate),
-            Gesture::WarpPixels { .. } => return Some(GizmoCursor::System(CursorIcon::Move)),
+            Gesture::WarpPixels { .. } | Gesture::WarpSelection { .. } => return Some(GizmoCursor::System(CursorIcon::Move)),
             Gesture::MovePivot => return Some(GizmoCursor::System(CursorIcon::Move)),
             Gesture::None => {}
             _ => return None,
@@ -387,12 +414,23 @@ impl App {
     }
 
     fn begin_warp(&mut self, target: WarpTarget, image_pos: FPoint) {
+        if self.tool == Tool::MoveSelection {
+            return self.begin_warp_selection(target, image_pos);
+        }
         self.lift_pixels();
         let tab = self.tab_mut();
         let Some(start) = tab.doc.floating().map(warp_start) else {
             return;
         };
         tab.gesture = Gesture::WarpPixels { target, start, anchor: image_pos };
+    }
+
+    fn begin_warp_selection(&mut self, target: WarpTarget, image_pos: FPoint) {
+        let Some(source) = self.tab().doc.shared_selection() else {
+            return;
+        };
+        let start = Quad::from_placement(&Placement::from_bounds(source.bounds()));
+        self.tab_mut().gesture = Gesture::WarpSelection { target, start, anchor: image_pos, source };
     }
 
     fn begin_move_pivot(&mut self) {
@@ -439,7 +477,7 @@ impl App {
         let tab = self.tab_mut();
         match &mut tab.gesture {
             Gesture::ScalePixels { handle, start } => {
-                let placement = snap_to_pixels(start.dragged(handle.sides(), image_pos, mods.shift));
+                let placement = snap_to_pixels(start.dragged(handle.sides(), image_pos, mods.shift, mods.alt));
                 let (method, rotation) = drag_quality(&placement, method, rotation);
                 let area = tab.doc.place_floating(placement, method, rotation);
                 tab.mark_dirty(area);
@@ -463,6 +501,17 @@ impl App {
                     tab.mark_dirty(area);
                 }
             }
+            Gesture::WarpSelection { target, start, anchor, source } => {
+                let (dx, dy) = ((image_pos.x - anchor.x).round(), (image_pos.y - anchor.y).round());
+                let warped = match *target {
+                    WarpTarget::Corner(index) => start.with_corner(index, on_grid(FPoint::new(start.corners[index].x + dx, start.corners[index].y + dy))),
+                    WarpTarget::Edge(index) => start.with_edge(index, dx, dy),
+                };
+                if let Some(quad) = warped {
+                    let shape = chequer_core::transform::warp_selection(source, &quad, drag_resample(&quad, method));
+                    tab.doc.replace_selection_live(shape);
+                }
+            }
             Gesture::RotateWarp { start, drag } => {
                 let quad = start.rotated_about(drag.pivot, drag.target(image_pos, mods));
                 let method = drag_resample(&quad, method);
@@ -475,7 +524,7 @@ impl App {
                 }
             }
             Gesture::ResizeSelection { handle, start, origin, current, .. } => {
-                let dragged = drag_frame(*start, *handle, image_pos, mods.shift);
+                let dragged = drag_frame(*start, *handle, image_pos, mods.shift, mods.alt);
                 let frame = clip_to(FRect::from(dragged.rounded()), tab.doc.bounds());
                 let Some((shape, source)) = origin.shaped(frame) else {
                     return;
@@ -500,29 +549,11 @@ impl App {
             let tab = self.tab_mut();
             tab.doc.record_selection_edit(HistoryKind::ModifySelection, before);
             tab.sel_origin = tab.doc.shared_selection().map(|result| SelectionOrigin { result, ..current });
+        } else if let Gesture::WarpSelection { source, .. } = gesture {
+            let tab = self.tab_mut();
+            tab.doc.record_selection_edit(HistoryKind::ModifySelection, Some(source));
+            tab.sel_origin = None;
         }
-    }
-
-    pub(crate) fn click_outside_selection(&mut self, canvas: Rect, pos: Pos2, button: PointerButton, mods: Modifiers) -> bool {
-        let reach = |gizmo: &crate::selection_ui::Gizmo| if gizmo.rotatable { ROTATE_ZONE_WIDTH } else { HANDLE_REACH };
-        let outside = self.selection_gizmo(canvas).is_some_and(|gizmo| gizmo.distance_outside(pos) > reach(&gizmo));
-        if !outside || !matches!(self.tool, Tool::MovePixels | Tool::MoveSelection) {
-            return false;
-        }
-        self.flush_pending();
-        let tab = self.tab_mut();
-        tab.doc.deselect();
-        tab.sel_origin = None;
-        if let Some(origin) = self.auto_move_origin.take() {
-            self.tool = origin;
-            let image_pos = self.tab().view.screen_to_image(canvas, pos);
-            if origin == Tool::Lasso {
-                self.begin_lasso(image_pos, button, mods);
-            } else {
-                self.begin_marquee(image_pos, button, mods);
-            }
-        }
-        true
     }
 }
 

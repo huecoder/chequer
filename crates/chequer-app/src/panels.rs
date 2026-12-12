@@ -925,15 +925,20 @@ impl App {
     }
 
     fn color_wheel(&mut self, ui: &mut Ui, ctx: &Context) {
-        let hsv = lit_value(self.colors.hsv);
-        let value = (hsv.v * 255.0).round() as u8;
-        if self.colors.wheel_value != Some(value) {
-            let image = make_wheel(hsv.v);
+        let mut hsv = lit_value(self.colors.hsv);
+        let palette_on = self.settings.palette_wheel && !self.colors.palette.colors.is_empty();
+        // While dragging over a palette wheel its mosaic stays put, otherwise each pick would reshuffle it under the pointer.
+        let shown_v = self.colors.wheel_hold.filter(|_| palette_on).unwrap_or(hsv.v);
+        let value = (shown_v * 255.0).round() as u8;
+        let wanted = palette_on.then_some(self.colors.palette.colors.as_slice());
+        if self.colors.wheel_value != Some(value) || self.colors.wheel_palette.as_deref() != wanted {
+            let image = make_wheel(shown_v, wanted);
             match self.colors.wheel_texture.as_mut() {
                 Some(texture) => texture.set(image, TextureOptions::NEAREST),
                 None => self.colors.wheel_texture = Some(ctx.load_texture("wheel", image, TextureOptions::NEAREST)),
             }
             self.colors.wheel_value = Some(value);
+            self.colors.wheel_palette = wanted.map(<[Rgb]>::to_vec);
         }
         let (rect, response) = ui.allocate_exact_size(vec2(WHEEL_SIZE as f32, WHEEL_SIZE as f32), Sense::click_and_drag());
         if let Some(texture) = &self.colors.wheel_texture {
@@ -941,16 +946,32 @@ impl App {
         }
         let center = rect.center();
         let radius = rect.width() / 2.0;
-        let mut hsv = hsv;
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on() || response.dragged()) {
+        let pressed = response.is_pointer_button_down_on() || response.dragged();
+        self.colors.wheel_hold = if pressed { self.colors.wheel_hold.or(Some(hsv.v)) } else { None };
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| pressed) {
             let offset = pos - center;
-            hsv.h = offset.y.atan2(offset.x).to_degrees().rem_euclid(360.0);
-            hsv.s = (offset.length() / radius).min(1.0);
-            self.apply_hsv(hsv);
+            if palette_on {
+                let unit = offset / radius;
+                let unit = if unit.length() > 1.0 { unit / unit.length() } else { unit };
+                let picked = nearest_site(&wheel_sites(&self.colors.palette.colors), unit.x, unit.y, shown_v).color;
+                self.apply_palette_color(picked);
+                hsv = self.colors.hsv;
+            } else {
+                hsv.h = offset.y.atan2(offset.x).to_degrees().rem_euclid(360.0);
+                hsv.s = (offset.length() / radius).min(1.0);
+                self.apply_hsv(hsv);
+            }
         }
         let marker = center + vec2(hsv.h.to_radians().cos(), hsv.h.to_radians().sin()) * (hsv.s * radius);
         ui.painter().circle_stroke(marker, 4.0, Stroke::new(1.0, Color32::BLACK));
         ui.painter().circle_stroke(marker, 5.0, Stroke::new(1.0, Color32::WHITE));
+    }
+
+    /// Sets the colour to a palette entry exactly, without a round trip through HSV.
+    fn apply_palette_color(&mut self, rgb: Rgb) {
+        let alpha = self.colors.active()[3];
+        self.colors.hsv = crate::color::rgb_to_hsv(rgb);
+        self.colors.set_active([rgb[0], rgb[1], rgb[2], alpha]);
     }
 
     fn value_slider(&mut self, ui: &mut Ui) {
@@ -1120,6 +1141,10 @@ impl App {
                         action = Some(candidate);
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.settings.palette_wheel, t(Text::PaletteWheel)).changed() {
+                    crate::config::save(&self.settings);
                 }
                 ui.separator();
                 ui.label(t(Text::SwatchSize));
@@ -1387,9 +1412,35 @@ fn make_square(hue: f32) -> ColorImage {
     ColorImage::new([WHEEL_SIZE, WHEEL_SIZE], pixels)
 }
 
-fn make_wheel(value: f32) -> ColorImage {
+/// A palette colour placed on the wheel where its hue and saturation say it belongs.
+struct WheelSite {
+    x: f32,
+    y: f32,
+    v: f32,
+    color: Rgb,
+}
+
+fn wheel_sites(colors: &[Rgb]) -> Vec<WheelSite> {
+    colors
+        .iter()
+        .map(|&color| {
+            let hsv = crate::color::rgb_to_hsv(color);
+            let angle = hsv.h.to_radians();
+            WheelSite { x: hsv.s * angle.cos(), y: hsv.s * angle.sin(), v: hsv.v, color }
+        })
+        .collect()
+}
+
+/// The palette colour closest to a wheel point (unit-disc coordinates) at the given brightness.
+fn nearest_site(sites: &[WheelSite], x: f32, y: f32, v: f32) -> &WheelSite {
+    let distance = |site: &WheelSite| (site.x - x).powi(2) + (site.y - y).powi(2) + (site.v - v).powi(2);
+    sites.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).expect("palette wheel needs at least one colour")
+}
+
+fn make_wheel(value: f32, palette: Option<&[Rgb]>) -> ColorImage {
     let size = WHEEL_SIZE as f32;
     let center = size / 2.0;
+    let sites = palette.map(wheel_sites);
     let mut pixels = Vec::with_capacity(WHEEL_SIZE * WHEEL_SIZE);
     for y in 0..WHEEL_SIZE {
         for x in 0..WHEEL_SIZE {
@@ -1399,7 +1450,10 @@ fn make_wheel(value: f32) -> ColorImage {
                 pixels.push(Color32::TRANSPARENT);
                 continue;
             }
-            let rgb = hsv_to_rgb(Hsv { h: dy.atan2(dx).to_degrees().rem_euclid(360.0), s: distance, v: value });
+            let rgb = match &sites {
+                Some(sites) => nearest_site(sites, dx / center, dy / center, value).color,
+                None => hsv_to_rgb(Hsv { h: dy.atan2(dx).to_degrees().rem_euclid(360.0), s: distance, v: value }),
+            };
             pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
         }
     }

@@ -23,7 +23,77 @@ const THEME_COLOR_PREFIX: &str = "theme_color.";
 const THEMES_DIR: &str = "themes";
 const RECOVERY_DIR: &str = "recovery";
 const LAYOUT_FILE: &str = "layout.ini";
+const TOOLS_FILE: &str = "tools.ini";
+const TOOLS_DEFAULTS_FILE: &str = "tools-defaults.ini";
+
+pub fn tool_options_text(options: &crate::tools::ToolOptions) -> String {
+    format!(
+        "size={}\neraser_size={}\nantialias={}\npixel_perfect={}\nsmooth_path={}\nsmooth_pencil={}\nsmooth_eraser={}\nsmooth_clone={}\ntolerance={}\nflood_global={}\npick_size={}\n",
+        options.size, options.eraser_size, options.antialias, options.pixel_perfect, options.smooth_path, options.smooth_pencil, options.smooth_eraser, options.smooth_clone, options.tolerance, options.flood_global, options.pick_size
+    )
+}
+
+pub fn read_last_tool_text() -> Option<String> {
+    std::fs::read_to_string(config_file(TOOLS_FILE)?).ok()
+}
+
+pub fn read_tool_defaults() -> Option<String> {
+    std::fs::read_to_string(config_file(TOOLS_DEFAULTS_FILE)?).ok()
+}
+
+pub fn save_tool_defaults(text: &str) {
+    let Some(path) = config_file(TOOLS_DEFAULTS_FILE) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+pub fn clear_tool_defaults() {
+    if let Some(path) = config_file(TOOLS_DEFAULTS_FILE) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub fn tool_text_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().filter_map(|line| line.split_once('=')).find(|(name, _)| name.trim() == key).map(|(_, value)| value.trim())
+}
+
+pub fn load_tool_options(options: &mut crate::tools::ToolOptions, text: &str) {
+    let size_range = crate::tools::BRUSH_SIZE_MIN..=crate::tools::BRUSH_SIZE_MAX;
+    for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+        let flag = value.trim().parse::<bool>();
+        let number = value.trim().parse::<f32>();
+        match (key.trim(), flag, number) {
+            ("size", _, Ok(n)) => options.size = n.clamp(*size_range.start(), *size_range.end()),
+            ("eraser_size", _, Ok(n)) => options.eraser_size = n.clamp(*size_range.start(), *size_range.end()),
+            ("tolerance", _, Ok(n)) => options.tolerance = n.clamp(0.0, 1.0),
+            ("antialias", Ok(b), _) => options.antialias = b,
+            ("pixel_perfect", Ok(b), _) => options.pixel_perfect = b,
+            ("smooth_path", Ok(b), _) => options.smooth_path = b,
+            ("smooth_pencil", Ok(b), _) => options.smooth_pencil = b,
+            ("smooth_eraser", Ok(b), _) => options.smooth_eraser = b,
+            ("smooth_clone", Ok(b), _) => options.smooth_clone = b,
+            ("flood_global", Ok(b), _) => options.flood_global = b,
+            ("pick_size", _, Ok(n)) if crate::tools::PICK_SIZES.iter().any(|(size, _)| *size == n as u32) => options.pick_size = n as u32,
+            _ => {}
+        }
+    }
+}
+
+pub fn save_tool_options_text(text: &str) {
+    let Some(path) = config_file(TOOLS_FILE) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
+}
 const RECENT_FILE: &str = "recent.txt";
+const WINDOW_FILE: &str = "window.txt";
 const PALETTE_FILE: &str = "palette.gpl";
 const BRUSHES_DIR: &str = "brushes";
 const ACTIVE_BRUSHES_FILE: &str = "active-brushes.chqbrush";
@@ -55,6 +125,37 @@ fn config_file(name: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(base.join(CONFIG_DIR).join(name))
+}
+
+pub fn instance_lock_path(name: &str) -> Option<PathBuf> {
+    config_file(name)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct WindowState {
+    pub size: [f32; 2],
+    pub maximized: bool,
+    pub tab_size: f32,
+}
+
+pub fn load_window() -> Option<WindowState> {
+    let text = std::fs::read_to_string(config_file(WINDOW_FILE)?).ok()?;
+    let mut parts = text.split_whitespace();
+    let width: f32 = parts.next()?.parse().ok()?;
+    let height: f32 = parts.next()?.parse().ok()?;
+    let maximized = parts.next()? == "1";
+    let tab_size = parts.next().and_then(|part| part.parse::<f32>().ok()).filter(|size| size.is_finite()).unwrap_or(0.0);
+    (width.is_finite() && height.is_finite()).then_some(WindowState { size: [width, height], maximized, tab_size })
+}
+
+pub fn save_window(state: WindowState) {
+    let Some(path) = config_file(WINDOW_FILE) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{} {} {} {}", state.size[0].round(), state.size[1].round(), u8::from(state.maximized), state.tab_size.round()));
 }
 
 pub fn brushes_dir() -> Option<PathBuf> {
@@ -120,6 +221,11 @@ fn apply(settings: &mut Settings, key: &str, value: &str) -> bool {
         "pen_wayland" => settings.pen_wayland = value == "true",
         "haptics" => settings.haptics = value == "true",
         "pen_only" => settings.pen_only = value == "true",
+        "tools_start_fixed" => settings.tools_start_fixed = value == "true",
+        "after_select" => settings.after_select = crate::app::AfterSelect::from_setting(value),
+        "palette_wheel" => settings.palette_wheel = value == "true",
+        "check_updates" => settings.check_updates = value == "true",
+        "skip_update" => settings.skipped_update = value.to_owned(),
         "volume_undo" => settings.volume_undo = value == "true",
         "pen_curve" => settings.pen_response.curve = parse_or(value, settings.pen_response.curve),
         "pen_dead_zone" => settings.pen_response.dead_zone = parse_or(value, settings.pen_response.dead_zone),
@@ -191,7 +297,7 @@ fn parse_hex(value: &str) -> Option<Color32> {
 
 pub fn to_text(settings: &Settings) -> String {
     let mut text = format!(
-        "lang={}\nui_scale={}\nfont={}\ngrain={}\ngrain_enabled={}\ntheme={}\ntrackpad={}\npinch_sensitivity={}\ngesture_rotate={}\ngesture_swipes={}\npen_wayland={}\nhaptics={}\npen_only={}\nvolume_undo={}\npen_curve={}\npen_dead_zone={}\npen_smoothing={}\npen_min_pressure={}\npicker_selector={}\npicker_rgb={}\npicker_hsv={}\npicker_alpha={}\npicker_hex={}\npicker_swatch={}\n",
+        "lang={}\nui_scale={}\nfont={}\ngrain={}\ngrain_enabled={}\ntheme={}\ntrackpad={}\npinch_sensitivity={}\ngesture_rotate={}\ngesture_swipes={}\npen_wayland={}\nhaptics={}\npen_only={}\ntools_start_fixed={}\nvolume_undo={}\npen_curve={}\npen_dead_zone={}\npen_smoothing={}\npen_min_pressure={}\npicker_selector={}\npicker_rgb={}\npicker_hsv={}\npicker_alpha={}\npicker_hex={}\npicker_swatch={}\n",
         if settings.lang == Lang::En {
             "en"
         } else {
@@ -211,6 +317,7 @@ pub fn to_text(settings: &Settings) -> String {
         settings.pen_wayland,
         settings.haptics,
         settings.pen_only,
+        settings.tools_start_fixed,
         settings.volume_undo,
         settings.pen_response.curve,
         settings.pen_response.dead_zone,
@@ -224,6 +331,7 @@ pub fn to_text(settings: &Settings) -> String {
         settings.picker.swatch.to_setting(),
     );
     text.push_str(&format!("layer_quick_settings={}\nlayer_double_click={}\ntimeline_cells={}\n", settings.layer_quick_settings, settings.layer_double_click.to_setting(), settings.timeline_cells.to_setting()));
+    text.push_str(&format!("palette_wheel={}\nafter_select={}\ncheck_updates={}\nskip_update={}\n", settings.palette_wheel, settings.after_select.to_setting(), settings.check_updates, settings.skipped_update));
     let onion = settings.animation.onion;
     let keys = settings.animation.keys;
     text.push_str(&format!(
@@ -361,6 +469,66 @@ pub fn load_seeded_brushes() -> Vec<String> {
 
 pub fn save_seeded_brushes(ids: &[String]) {
     save_lines(SEEDED_BRUSHES_FILE, ids);
+}
+
+const EXPORT_FILE: &str = "export.ini";
+
+pub fn load_export() -> chequer_core::sprite_sheet::ExportSettings {
+    use chequer_core::io::SaveOptions;
+    use chequer_core::sprite_sheet::{ExportMode, FORMATS, FrameOrder, LOOPS_MAX, Metadata, SCALE_MAX, SPACING_MAX, SPEED_MAX, SPEED_MIN};
+    let mut settings = chequer_core::sprite_sheet::ExportSettings::default();
+    for line in load_lines(EXPORT_FILE) {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let on = value == "true";
+        let number = value.parse::<u32>().unwrap_or(0);
+        match key {
+            "mode" => settings.mode = match value { "gif" => ExportMode::Gif, "frames" => ExportMode::Frames, _ => ExportMode::Sheet },
+            "format" if FORMATS.contains(&value) => settings.format = SaveOptions::for_extension(value).unwrap_or(settings.format),
+            "column_major" => settings.column_major = on,
+            "spacing" => settings.spacing = number.min(SPACING_MAX),
+            "margin" => settings.margin = number.min(SPACING_MAX),
+            "extrude" => settings.extrude = on,
+            "optimize" => settings.optimize = on,
+            "background" => settings.background = u32::from_str_radix(value, 16).ok().filter(|_| value.len() == 6).map(|rgb| [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255]),
+            "meta" => settings.meta = match value { "json" => Metadata::Json, "xml" => Metadata::Xml, _ => Metadata::None },
+            "zip" => settings.zip = on,
+            "scale_on" => settings.scale_on = on,
+            "scale" => settings.scale = number.clamp(1, SCALE_MAX),
+            "order" => settings.order = match value { "reverse" => FrameOrder::Reverse, "pingpong" => FrameOrder::PingPong, _ => FrameOrder::Forward },
+            "speed" => settings.speed = number.clamp(SPEED_MIN, SPEED_MAX),
+            "loops" => settings.loops = number.min(LOOPS_MAX),
+            _ => {}
+        }
+    }
+    settings
+}
+
+pub fn save_export(settings: &chequer_core::sprite_sheet::ExportSettings) {
+    use chequer_core::sprite_sheet::{ExportMode, FrameOrder, Metadata};
+    let mode = match settings.mode { ExportMode::Sheet => "sheet", ExportMode::Gif => "gif", ExportMode::Frames => "frames" };
+    let meta = match settings.meta { Metadata::None => "none", Metadata::Json => "json", Metadata::Xml => "xml" };
+    let order = match settings.order { FrameOrder::Forward => "forward", FrameOrder::Reverse => "reverse", FrameOrder::PingPong => "pingpong" };
+    let background = settings.background.map_or("none".to_owned(), |[r, g, b, _]| format!("{r:02x}{g:02x}{b:02x}"));
+    let lines = [
+        format!("mode={mode}"),
+        format!("format={}", settings.format.extension()),
+        format!("column_major={}", settings.column_major),
+        format!("spacing={}", settings.spacing),
+        format!("margin={}", settings.margin),
+        format!("extrude={}", settings.extrude),
+        format!("optimize={}", settings.optimize),
+        format!("background={background}"),
+        format!("meta={meta}"),
+        format!("zip={}", settings.zip),
+        format!("scale_on={}", settings.scale_on),
+        format!("scale={}", settings.scale),
+        format!("order={order}"),
+        format!("speed={}", settings.speed),
+        format!("loops={}", settings.loops),
+    ];
+    save_lines(EXPORT_FILE, &lines);
 }
 
 fn load_lines(name: &str) -> Vec<String> {

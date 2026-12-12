@@ -242,6 +242,17 @@ fn encode_gif_animation(document: &Document) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
+pub fn encode_gif_frames(frames: &[(Raster, u32)], loops: u32) -> Result<Vec<u8>, IoError> {
+    let mut out = Vec::new();
+    let mut encoder = GifEncoder::new_with_speed(&mut out, GIF_ENCODER_SPEED);
+    encoder.set_repeat(if loops == 0 { Repeat::Infinite } else { Repeat::Finite(loops.min(u16::MAX as u32) as u16) })?;
+    for (raster, duration_ms) in frames {
+        encoder.encode_frame(Frame::from_parts(rgba_image(raster)?, 0, 0, Delay::from_numer_denom_ms(*duration_ms, 1)))?;
+    }
+    drop(encoder);
+    Ok(out)
+}
+
 pub fn save_document(path: &Path, document: &Document, options: &SaveOptions) -> Result<(), IoError> {
     std::fs::write(path, encode_document(document, options)?)?;
     Ok(())

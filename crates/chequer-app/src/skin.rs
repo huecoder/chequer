@@ -231,7 +231,12 @@ pub struct Skin {
 impl Skin {
     pub fn install(ctx: &Context, theme: Theme, icons_dir: Option<&Path>) -> (Self, Option<String>) {
         set_theme(theme);
-        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        ctx.set_theme(egui::Theme::Light);
+        ctx.options_mut(|options| {
+            options.zoom_with_keyboard = false;
+            options.sync_window_theme = false;
+        });
+        sync_window_theme(ctx);
         crate::scroll_fx::allow_fast_scroll(ctx);
         let font_error = refresh_style(ctx);
         let skin = Self { icons: Icons::load(ctx, icons_dir), grain: make_grain(ctx), grain_strength: AtomicU32::new(GRAIN_DEFAULT_STRENGTH.to_bits()), checker: make_checker(ctx), ants: make_ants_pattern(ctx), logo: make_logo(ctx) };
@@ -611,6 +616,18 @@ fn font_id(size: f32, kind: FontKind, ppp: f32) -> FontId {
         FontKind::Regular => FontId::proportional(size),
         FontKind::Bold => FontId::new(size, semibold_family()),
         FontKind::Mono => FontId::monospace(size),
+    }
+}
+
+/// Tells the native window (title bar) whether the current theme is dark.
+/// egui's own sync is off: its theme stays Light because `apply_style` builds on `Visuals::light()`.
+pub fn sync_window_theme(ctx: &Context) {
+    let [r, g, b, _] = theme().chrome.to_array();
+    let dark = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 < 128;
+    let id = egui::Id::new("window-theme-dark");
+    if ctx.data(|data| data.get_temp::<bool>(id)) != Some(dark) {
+        ctx.data_mut(|data| data.insert_temp(id, dark));
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
     }
 }
 

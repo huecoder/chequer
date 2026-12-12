@@ -18,6 +18,7 @@ const PRESSURE_SCATTER_REACH: f32 = 1.0;
 const PRESSURE_SPACING_REACH: f32 = 3.0;
 const MAX_TILT_DEGREES: f32 = 90.0;
 const MIN_SPEED_SCALE: f32 = 0.1;
+const PRESSURE_DEADBAND: f32 = 0.01;
 const DEPLETION_LENGTH_IN_SIZES: f32 = 60.0;
 const HUE_JITTER_TURNS: f32 = 0.5;
 const STAMP_MARGIN: i32 = 1;
@@ -146,7 +147,10 @@ impl Stroke {
     }
 
     pub fn set_pressure(&mut self, pressure: f32) {
-        self.pressure = pressure.clamp(0.0, 1.0);
+        let pressure = pressure.clamp(0.0, 1.0);
+        if (pressure - self.pressure).abs() >= PRESSURE_DEADBAND || pressure == 0.0 || pressure == 1.0 {
+            self.pressure = pressure;
+        }
     }
 
     pub fn set_tilt(&mut self, tilt: Option<Tilt>) {

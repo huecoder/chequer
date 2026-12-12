@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use chequer_core::blend::BlendMode;
-use chequer_core::document::{AlphaMode, Document, MAX_SIDE, Resample};
+use chequer_core::document::{AlphaMode, Document, LARGE_SIDE, Resample};
 use chequer_core::geom::IPoint;
 use chequer_core::io::{SaveOptions, load_raster};
 use chequer_core::raster::{Raster, Rgba};
@@ -101,6 +101,8 @@ pub struct ColorState {
     pub hex_buffer: String,
     pub hex_synced: Rgba,
     pub wheel_value: Option<u8>,
+    pub wheel_palette: Option<Vec<crate::palette::Rgb>>,
+    pub wheel_hold: Option<f32>,
     pub wheel_texture: Option<egui::TextureHandle>,
     pub square_hue: Option<u16>,
     pub square_texture: Option<egui::TextureHandle>,
@@ -142,6 +144,41 @@ pub enum SystemFonts {
     Ready(Vec<String>),
 }
 
+/// What the toolbar switches to right after a new selection is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AfterSelect {
+    Stay,
+    #[default]
+    MovePixels,
+    MoveSelection,
+}
+
+impl AfterSelect {
+    pub fn to_setting(self) -> &'static str {
+        match self {
+            AfterSelect::Stay => "stay",
+            AfterSelect::MovePixels => "move_pixels",
+            AfterSelect::MoveSelection => "move_selection",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "stay" => AfterSelect::Stay,
+            "move_selection" => AfterSelect::MoveSelection,
+            _ => AfterSelect::MovePixels,
+        }
+    }
+
+    pub fn tool(self) -> Option<Tool> {
+        match self {
+            AfterSelect::Stay => None,
+            AfterSelect::MovePixels => Some(Tool::MovePixels),
+            AfterSelect::MoveSelection => Some(Tool::MoveSelection),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lang: Lang,
@@ -158,12 +195,17 @@ pub struct Settings {
     pub pen_wayland: bool,
     pub haptics: bool,
     pub pen_only: bool,
+    pub tools_start_fixed: bool,
+    pub after_select: AfterSelect,
+    pub check_updates: bool,
+    pub skipped_update: String,
     pub volume_undo: bool,
     pub pen_response: crate::pen::PenResponse,
     pub picker: crate::panels::PickerLayout,
     pub compact_colors: bool,
     pub high_contrast_icons: bool,
     pub palette_below: bool,
+    pub palette_wheel: bool,
     pub layer_quick_settings: bool,
     pub layer_double_click: crate::panels::LayerDoubleClick,
     pub timeline_cells: crate::timeline::TimelineCells,
@@ -192,12 +234,17 @@ impl Default for Settings {
             pen_wayland: false,
             haptics: true,
             pen_only: false,
+            tools_start_fixed: false,
+            after_select: AfterSelect::MovePixels,
+            check_updates: true,
+            skipped_update: String::new(),
             volume_undo: false,
             pen_response: Default::default(),
             picker: Default::default(),
             compact_colors: false,
             high_contrast_icons: false,
             palette_below: false,
+            palette_wheel: false,
             layer_quick_settings: false,
             layer_double_click: Default::default(),
             timeline_cells: Default::default(),
@@ -215,7 +262,10 @@ impl Settings {
     pub fn reset_tab(&mut self, tab: SettingsTab) {
         let defaults = Self::default();
         match tab {
-            SettingsTab::General => self.lang = defaults.lang,
+            SettingsTab::General => {
+                self.lang = defaults.lang;
+                self.check_updates = defaults.check_updates;
+            }
             SettingsTab::Interface => {
                 self.ui_scale = defaults.ui_scale;
                 self.picker = defaults.picker;
@@ -223,6 +273,7 @@ impl Settings {
                 self.high_contrast_icons = defaults.high_contrast_icons;
                 crate::icons::set_high_contrast(defaults.high_contrast_icons);
                 self.palette_below = defaults.palette_below;
+                self.palette_wheel = defaults.palette_wheel;
                 self.layer_quick_settings = defaults.layer_quick_settings;
                 self.layer_double_click = defaults.layer_double_click;
                 self.timeline_cells = defaults.timeline_cells;
@@ -240,6 +291,10 @@ impl Settings {
                 self.pen_only = defaults.pen_only;
                 self.volume_undo = defaults.volume_undo;
                 self.pen_response = defaults.pen_response;
+            }
+            SettingsTab::Tools => {
+                self.tools_start_fixed = defaults.tools_start_fixed;
+                self.after_select = defaults.after_select;
             }
             SettingsTab::Themes => {
                 self.theme_id = defaults.theme_id;
@@ -273,9 +328,11 @@ enum WindowFit {
 }
 
 pub enum FileEvent {
+    UpdateFound(crate::update::Update),
     Opened(Vec<PathBuf>),
     OpenedFromOutside(Vec<(PathBuf, bool)>),
     SavePath { tab: usize, path: PathBuf },
+    ExportPath { tab: usize, path: PathBuf, settings: Box<chequer_core::sprite_sheet::ExportSettings> },
     FontImport(PathBuf),
     SystemFonts(Vec<String>),
     SettingsExportPath(PathBuf),
@@ -297,6 +354,7 @@ pub enum Command {
     Save,
     SaveAs,
     SaveAll,
+    ExportAnimation,
     Share,
     CloseTab,
     Exit,
@@ -380,12 +438,15 @@ pub struct App {
     pub(crate) panels: Panels,
     pub(crate) timeline: crate::timeline::TimelineState,
     saved_layout: String,
+    saved_tools: String,
+    pub(crate) tool_defaults: Option<String>,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) clipboard: Clipboard,
     pub(crate) settings: Settings,
     pub(crate) status: Option<String>,
     pub(crate) file_tx: Sender<FileEvent>,
     file_rx: Receiver<FileEvent>,
+    pending_update: Option<crate::update::Update>,
     pub(crate) untitled_counter: u32,
     pub(crate) hover_pixel: Option<IPoint>,
     pub(crate) show_grid: bool,
@@ -420,6 +481,9 @@ pub(crate) keyboard_dismissed: bool,
     pub(crate) export_flash: Option<f64>,
     pub(crate) floating_resample: (Resample, chequer_core::transform::RotationMethod),
     window_fit: WindowFit,
+    window_state: Option<crate::config::WindowState>,
+    copy_origin: Option<CopyOrigin>,
+    pub(crate) tab_size: f32,
     window_title: String,
     pub(crate) welcome_banner: Option<egui::TextureHandle>,
     pub(crate) effect: Option<crate::effects_ui::EffectWindow>,
@@ -429,6 +493,9 @@ pub(crate) keyboard_dismissed: bool,
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        if let Some(state) = &cc.wgpu_render_state {
+            crate::GPU_SIDE_LIMIT.store(state.device.limits().max_texture_dimension_2d, std::sync::atomic::Ordering::Relaxed);
+        }
         crate::sound::start();
         let recovered = crate::recovery::restore_abandoned();
         let recovery = crate::recovery::Session::open();
@@ -463,6 +530,7 @@ let skin = Arc::new(skin);
         i18n::register_texts(crate::effect_texts::EFFECT_TEXTS).expect("ключи текстов встроенных эффектов не повторяются");
         i18n::register_texts(crate::brush_texts::BRUSH_TEXTS).expect("ключи текстов встроенных кистей не повторяются");
         let (applied_pixel, applied_font) = (settings.ui_pixel, settings.font.clone());
+        let (start_fixed, tool_defaults) = (settings.tools_start_fixed, crate::config::read_tool_defaults());
         let mut app = Self {
             recovery,
             last_autosave: 0.0,
@@ -470,7 +538,16 @@ let skin = Arc::new(skin);
             tabs: Vec::new(),
             active: 0,
             tool: Tool::Pencil,
-            options: crate::brush_library::restore_active(ToolOptions::default()),
+            options: {
+                let mut options = crate::brush_library::restore_active(ToolOptions::default());
+                let start_text = if start_fixed { tool_defaults.clone() } else { None };
+                if let Some(text) = start_text.or_else(crate::config::read_last_tool_text) {
+                    crate::config::load_tool_options(&mut options, &text);
+                }
+                options
+            },
+            saved_tools: String::new(),
+            tool_defaults,
             colors: ColorState {
                 primary: DEFAULT_PRIMARY,
                 secondary: DEFAULT_SECONDARY,
@@ -479,6 +556,8 @@ let skin = Arc::new(skin);
                 hex_buffer: String::new(),
                 hex_synced: [0; 4],
                 wheel_value: None,
+                wheel_palette: None,
+                wheel_hold: None,
                 wheel_texture: None,
                 square_hue: None,
                 square_texture: None,
@@ -496,6 +575,7 @@ let skin = Arc::new(skin);
             status: None,
             file_tx,
             file_rx,
+            pending_update: None,
             untitled_counter: 0,
             hover_pixel: None,
             show_grid: false,
@@ -529,7 +609,10 @@ keyboard_dismissed: false,
             layer_move: None,
             export_flash: None,
             floating_resample: (ToolOptions::default().move_resample, ToolOptions::default().rotation),
-            window_fit: WindowFit::Pending,
+            window_fit: if !cfg!(target_os = "android") && crate::config::load_window().is_some_and(|saved| saved.maximized) { WindowFit::Done } else { WindowFit::Pending },
+            window_state: None,
+            copy_origin: None,
+            tab_size: crate::menus::tab_size_from_saved(if cfg!(target_os = "android") { None } else { crate::config::load_window().map(|saved| saved.tab_size) }),
             window_title: String::new(),
             welcome_banner: None,
             effect: None,
@@ -557,6 +640,9 @@ keyboard_dismissed: false,
         if let Some(message) = font_error {
             app.fail(message);
         }
+        if app.settings.check_updates {
+            crate::update::check_in_background(app.file_tx.clone(), cc.egui_ctx.clone());
+        }
         app
     }
 
@@ -581,6 +667,10 @@ keyboard_dismissed: false,
     }
 
     pub(crate) fn new_document_with(&mut self, width: u32, height: u32, setup: NewDocumentSetup) {
+        if let Err(message) = self.check_side_fits(width, height) {
+            self.fail(message);
+            return;
+        }
         match setup.build(width, height) {
             Ok(doc) => {
                 self.discard_blank_placeholder();
@@ -607,9 +697,18 @@ keyboard_dismissed: false,
     pub(crate) fn push_tab(&mut self, tab: DocTab) {
         self.discard_blank_placeholder();
         self.flush_pending();
+        let (width, height) = (tab.doc.width(), tab.doc.height());
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.tab_slot = Some(Slot::start(Slide::In, self.active));
+        if width.max(height) > LARGE_SIDE {
+            self.dialog = Some(Dialog::Notice(format!("{width}×{height}. {}", t(Text::LargeImageNotice))));
+        }
+    }
+
+    fn check_side_fits(&self, width: u32, height: u32) -> Result<(), String> {
+        let limit = crate::side_limit();
+        if width.max(height) > limit { Err(format!("{width}×{height}. {} {limit}", t(Text::GpuSideLimit))) } else { Ok(()) }
     }
 
     fn load_document(path: &Path) -> Result<Document, String> {
@@ -634,7 +733,8 @@ keyboard_dismissed: false,
             self.switch_tab(index);
             return;
         }
-        match Self::load_document(path) {
+        let loaded = Self::load_document(path).and_then(|doc| self.check_side_fits(doc.width(), doc.height()).map(|()| doc));
+        match loaded {
             Ok(mut doc) => {
                 self.adopt_document_palette(&mut doc);
                 let has_history = !doc.history().is_empty();
@@ -831,12 +931,82 @@ keyboard_dismissed: false,
         self.say(t(Text::SettingsImported));
     }
 
+    pub(crate) fn open_export(&mut self, tab: usize, path: Option<PathBuf>, gif: bool) {
+        let doc = &self.tabs[tab].doc;
+        let count = doc.frame_count() as u32;
+        let stem = Path::new(&self.tabs[tab].name).with_extension("").to_string_lossy().into_owned();
+        let mut settings = crate::config::load_export();
+        settings.columns = (count as f32).sqrt().ceil() as u32;
+        settings.from = 1;
+        settings.to = count;
+        settings.prefix = stem;
+        if gif {
+            settings.mode = chequer_core::sprite_sheet::ExportMode::Gif;
+        }
+        self.dialog = Some(Dialog::Export(Box::new(crate::export_dialog::ExportDialog::new(tab, settings, path, count, doc.snapshot()))));
+    }
+
+    pub(crate) fn pick_export_path(&self, ctx: &Context, tab: usize, settings: chequer_core::sprite_sheet::ExportSettings) {
+        use chequer_core::sprite_sheet::ExportMode;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        let stem = Path::new(&self.tabs[tab].name).with_extension("").to_string_lossy().into_owned();
+        let extension = match settings.mode {
+            ExportMode::Gif => "gif",
+            _ if settings.zip => "zip",
+            _ => settings.format.extension(),
+        };
+        let name = match settings.mode {
+            ExportMode::Sheet => format!("{stem}-sheet.{extension}"),
+            _ => format!("{stem}.{extension}"),
+        };
+        std::thread::spawn(move || {
+            if let Some(path) = crate::filepicker::new_dialog().set_file_name(name).add_filter(extension.to_uppercase(), &[extension]).save_file() {
+                let _ = tx.send(FileEvent::ExportPath { tab, path, settings: Box::new(settings) });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(crate) fn write_export(&mut self, tab: usize, path: PathBuf, settings: chequer_core::sprite_sheet::ExportSettings) {
+        let Some(source) = self.tabs.get(tab) else {
+            return;
+        };
+        crate::config::save_export(&settings);
+        match chequer_core::sprite_sheet::export(&source.doc, &settings, &path) {
+            Ok(()) => {
+                self.say(t(Text::Saved));
+                crate::sound::play_export();
+            }
+            Err(e) => self.fail(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn default_save_extension(&self, tab: usize) -> &'static str {
+        let tab = &self.tabs[tab];
+        let from_path = tab.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).and_then(SaveOptions::for_extension);
+        let (layers, frames) = (tab.doc.layers().len(), tab.doc.frame_count());
+        match tab.save_options.or(from_path) {
+            Some(options) if (layers <= 1 || options.keeps_layers()) && (frames <= 1 || options.keeps_frames()) => options.extension(),
+            _ => chequer_core::chq::FILE_EXTENSION,
+        }
+    }
+
     fn pick_save_path(&self, ctx: &Context, tab: usize) {
         let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
-        let suggested = self.tabs[tab].path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        let name = suggested.unwrap_or_else(|| format!("{}.{}", self.tabs[tab].name, chequer_core::chq::FILE_EXTENSION));
+        let default = self.default_save_extension(tab);
+        let stem = self.tabs[tab].path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.tabs[tab].name.clone());
+        let stem = match Path::new(&stem).extension().and_then(|e| e.to_str()) {
+            Some(extension) if is_image_extension(extension) => Path::new(&stem).with_extension("").to_string_lossy().into_owned(),
+            _ => stem,
+        };
+        let name = format!("{stem}.{default}");
         std::thread::spawn(move || {
-            if let Some(path) = crate::filepicker::new_dialog().set_file_name(name).save_file() {
+            let mut dialog = crate::filepicker::new_dialog().set_file_name(name);
+            let ordered = std::iter::once(default).chain(crate::dialogs::SAVE_EXTENSIONS.into_iter().filter(|extension| *extension != default));
+            for extension in ordered {
+                dialog = dialog.add_filter(crate::dialogs::extension_label(extension), &[extension]);
+            }
+            if let Some(path) = dialog.save_file() {
                 let _ = tx.send(FileEvent::SavePath { tab, path });
                 ctx.request_repaint();
             }
@@ -849,9 +1019,22 @@ keyboard_dismissed: false,
         }
         while let Ok(event) = self.file_rx.try_recv() {
             match event {
+                FileEvent::UpdateFound(update) => {
+                    if update.version != self.settings.skipped_update {
+                        self.pending_update = Some(update);
+                    }
+                }
                 FileEvent::Opened(paths) => paths.iter().for_each(|p| self.open_path(p)),
-                FileEvent::OpenedFromOutside(files) => self.open_from_outside(&files),
+                FileEvent::OpenedFromOutside(files) => {
+                    self.open_from_outside(&files);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    // Briefly topmost: the only way to raise the window when the OS refuses plain focus (Windows).
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::viewport::WindowLevel::AlwaysOnTop));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 FileEvent::SavePath { tab, path } => self.begin_save_to(ctx, tab, path),
+                FileEvent::ExportPath { tab, path, settings } => self.write_export(tab, path, *settings),
                 FileEvent::FontImport(path) => self.import_font(path),
                 FileEvent::SystemFonts(families) => self.system_fonts = SystemFonts::Ready(families),
                 FileEvent::SettingsExportPath(path) => self.export_settings(&path),
@@ -863,6 +1046,11 @@ keyboard_dismissed: false,
                 FileEvent::BrushTexturePath(slot, path) => self.load_brush_texture(slot, &path),
                 FileEvent::BrushLayerPath(pick, path) => self.load_brush_layer(pick, &path),
                 FileEvent::BrushExportPath(path) => self.export_brush(&path),
+            }
+        }
+        if self.dialog.is_none() {
+            if let Some(update) = self.pending_update.take() {
+                self.dialog = Some(Dialog::Update(Box::new(crate::update::UpdateDialog::new(update))));
             }
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
@@ -898,11 +1086,19 @@ keyboard_dismissed: false,
             return;
         }
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
+        if extension.eq_ignore_ascii_case("gif") && self.tabs[tab_index].doc.frame_count() > 1 {
+            self.open_export(tab_index, Some(path), true);
+            return;
+        }
+        let default = self.default_save_extension(tab_index);
         let options = SaveOptions::for_extension(&extension).unwrap_or_else(|| {
             if !cfg!(target_os = "android") {
-                path.set_extension("png");
+                let mut name = path.clone().into_os_string();
+                name.push(".");
+                name.push(default);
+                path = PathBuf::from(name);
             }
-            SaveOptions::for_extension("png").expect("png поддерживается")
+            SaveOptions::for_extension(default).expect("формат по умолчанию поддерживается")
         });
         let options = match self.tabs[tab_index].save_options {
             Some(previous) if std::mem::discriminant(&previous) == std::mem::discriminant(&options) => previous,
@@ -944,6 +1140,8 @@ keyboard_dismissed: false,
     fn copy(&mut self, merged: bool) {
         self.flush_pending();
         let raster = self.tab_mut().doc.copy_selection(merged);
+        let area = self.tab().doc.selection_or_canvas();
+        self.copy_origin = Some(CopyOrigin { at: IPoint::new(area.x0, area.y0), fingerprint: raster_fingerprint(&raster) });
         if let Err(e) = self.clipboard.set(&raster) {
             self.say(e);
         }
@@ -1022,7 +1220,7 @@ keyboard_dismissed: false,
             tab.doc.add_layer(name);
             tab.mark_all_dirty();
         }
-        let corner = visible_corner(tab, viewport);
+        let corner = self.copy_origin.filter(|origin| origin.fingerprint == raster_fingerprint(&raster)).map(|origin| origin.at).filter(|&at| paste_stays_visible(tab, viewport, at, &raster)).unwrap_or_else(|| visible_corner(tab, viewport));
         let mut area = tab.doc.paste(raster, corner);
         area = area.union(tab.doc.set_floating_mode(float_mode));
         tab.mark_dirty(area);
@@ -1073,6 +1271,7 @@ keyboard_dismissed: false,
             Command::SaveAs => self.save(ctx, true),
             Command::Share => self.share_image(),
             Command::SaveAll => self.save_all(ctx),
+            Command::ExportAnimation => self.open_export(self.active, None, false),
             Command::CloseTab => self.close_tab(self.active),
             Command::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Command::NextTab => self.switch_tab((self.active + 1) % self.tabs.len()),
@@ -1366,8 +1565,8 @@ keyboard_dismissed: false,
                 continue;
             }
             match key {
-                Key::OpenBracket => self.options.adjust_size(-crate::tools::BRUSH_SIZE_STEP),
-                Key::CloseBracket => self.options.adjust_size(crate::tools::BRUSH_SIZE_STEP),
+                Key::OpenBracket => self.options.adjust_size(self.tool, -crate::tools::BRUSH_SIZE_STEP),
+                Key::CloseBracket => self.options.adjust_size(self.tool, crate::tools::BRUSH_SIZE_STEP),
                 Key::BrowserBack => self.go_back(ctx),
                 Key::Enter if self.enter_plays() => self.run(ctx, Command::PlayFromStart),
                 Key::Enter | Key::Escape => self.run(ctx, if self.has_pending() { Command::Commit } else { Command::Deselect }),
@@ -1392,7 +1591,7 @@ keyboard_dismissed: false,
         });
         for (key, _) in size_steps {
             let sign = if key == Key::CloseBracket { 1.0 } else { -1.0 };
-            self.options.adjust_size(sign * crate::tools::BRUSH_SIZE_STEP_LARGE);
+            self.options.adjust_size(self.tool, sign * crate::tools::BRUSH_SIZE_STEP_LARGE);
         }
     }
 
@@ -1472,6 +1671,34 @@ fn key_letter(key: Key) -> Option<char> {
         Key::H => 'h',
         _ => return None,
     })
+}
+
+fn is_image_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("pdn") || SaveOptions::for_extension(extension).is_some()
+}
+
+#[derive(Clone, Copy)]
+struct CopyOrigin {
+    at: IPoint,
+    fingerprint: u64,
+}
+
+fn raster_fingerprint(raster: &Raster) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (raster.width(), raster.height()).hash(&mut hasher);
+    raster.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn paste_stays_visible(tab: &DocTab, canvas: Rect, at: IPoint, raster: &Raster) -> bool {
+    let (width, height) = (raster.width() as i32, raster.height() as i32);
+    if at.x < 0 || at.y < 0 || at.x + width > tab.doc.width() as i32 || at.y + height > tab.doc.height() as i32 {
+        return false;
+    }
+    let (top_left, bottom_right) = (tab.view.screen_to_image(canvas, canvas.min), tab.view.screen_to_image(canvas, canvas.max));
+    let (center_x, center_y) = (at.x as f32 + width as f32 / 2.0, at.y as f32 + height as f32 / 2.0);
+    center_x >= top_left.x && center_x <= bottom_right.x && center_y >= top_left.y && center_y <= bottom_right.y
 }
 
 fn visible_corner(tab: &DocTab, canvas: Rect) -> IPoint {
@@ -1586,6 +1813,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.recovery = None;
         crate::config::save_panels(&self.panels);
+        if let Some(state) = self.window_state {
+            crate::config::save_window(state);
+        }
     }
 
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
@@ -1610,7 +1840,9 @@ impl eframe::App for App {
         crate::scroll_fx::boost_fast_scroll(&ctx);
         self.apply_scale(&ctx);
         self.fit_window_to_monitor(&ctx);
+        self.track_window_state(&ctx);
         self.poll_file_events(&ctx);
+        self.sync_auto_tool();
         crate::device::set_haptics_enabled(self.settings.haptics);
         self.stylus.set_pen_only(self.settings.pen_only);
         crate::device::capture_volume_keys(self.settings.volume_undo);
@@ -1620,7 +1852,6 @@ impl eframe::App for App {
         self.trackpad.set_mode(self.settings.trackpad.mode, &ctx);
         self.pen.update(&ctx, self.settings.pen_wayland, self.settings.pen_response, |device| self.stylus.draws(device));
         self.apply_gestures(&ctx);
-        self.sync_auto_tool();
         self.handle_shortcuts(&ctx);
         self.handle_close_request(&ctx);
         self.show_top_bars(ui, &ctx);
@@ -1646,6 +1877,11 @@ impl App {
             crate::config::save_panels_text(&layout);
             self.saved_layout = layout;
         }
+        let tools = crate::config::tool_options_text(&self.options);
+        if tools != self.saved_tools {
+            crate::config::save_tool_options_text(&tools);
+            self.saved_tools = tools;
+        }
     }
 
     fn autosave(&mut self, ctx: &Context) {
@@ -1661,7 +1897,7 @@ impl App {
 
     fn clipboard_image_size(&mut self) -> Option<(u32, u32)> {
         let raster = self.clipboard.get().ok().flatten()?;
-        Some((raster.width().min(MAX_SIDE), raster.height().min(MAX_SIDE)))
+        Some((raster.width().min(crate::side_limit()), raster.height().min(crate::side_limit())))
     }
 
     fn apply_scale(&mut self, ctx: &Context) {
@@ -1712,6 +1948,25 @@ impl App {
             }
             WindowFit::Resizing { .. } | WindowFit::Done => {}
         }
+    }
+
+    fn track_window_state(&mut self, ctx: &Context) {
+        if cfg!(target_os = "android") {
+            return;
+        }
+        let (inner, maximized, minimized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized, i.viewport().minimized));
+        if minimized == Some(true) {
+            return;
+        }
+        let maximized = maximized == Some(true);
+        let kept = self.window_state.map(|state| state.size);
+        let size = match (maximized, inner, kept) {
+            (false, Some(inner), _) => [inner.width(), inner.height()],
+            (true, _, Some(kept)) => kept,
+            (true, Some(inner), None) => [inner.width() * 0.8, inner.height() * 0.8],
+            _ => return,
+        };
+        self.window_state = Some(crate::config::WindowState { size, maximized, tab_size: self.tab_size });
     }
 
     fn handle_close_request(&mut self, ctx: &Context) {

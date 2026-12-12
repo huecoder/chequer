@@ -100,7 +100,7 @@ pub fn watch_view_requests(on_opened: impl Fn(Vec<(std::path::PathBuf, bool)>) +
     #[cfg(target_os = "android")]
     android::watch_view_requests(on_opened);
     #[cfg(not(target_os = "android"))]
-    let _ = on_opened;
+    crate::instance::listen(on_opened);
 }
 
 #[cfg(target_os = "android")]

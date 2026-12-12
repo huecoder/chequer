@@ -78,18 +78,19 @@ impl Placement {
         Self { center: FPoint::new(pivot.x + dx * cos - dy * sin, pivot.y + dx * sin + dy * cos), angle: self.angle + delta, ..self }
     }
 
-    pub fn dragged(self, sides: Sides, pointer: FPoint, proportional: bool) -> Self {
+    pub fn dragged(self, sides: Sides, pointer: FPoint, proportional: bool, from_center: bool) -> Self {
         let anchor_fraction = |side: i8| match side {
             s if s < 0 => 1.0,
             s if s > 0 => 0.0,
             _ => 0.5,
         };
-        let anchor = self.point(anchor_fraction(sides.x), anchor_fraction(sides.y));
+        let anchor = if from_center { self.center } else { self.point(anchor_fraction(sides.x), anchor_fraction(sides.y)) };
+        let span = if from_center { 2.0 } else { 1.0 };
         let (ex, ey) = self.axes();
         let (dx, dy) = (pointer.x - anchor.x, pointer.y - anchor.y);
         let (reach_x, reach_y) = (dx * ex.x + dy * ex.y, dx * ey.x + dy * ey.y);
         let direction = |reach: f32, side: i8| if reach != 0.0 { reach.signum() } else { f32::from(side.signum()) };
-        let (mut width, mut height) = (if sides.x != 0 { reach_x.abs() } else { self.width }, if sides.y != 0 { reach_y.abs() } else { self.height });
+        let (mut width, mut height) = (if sides.x != 0 { reach_x.abs() * span } else { self.width }, if sides.y != 0 { reach_y.abs() * span } else { self.height });
         if proportional && self.width > 0.0 && self.height > 0.0 {
             let scale = match (sides.x != 0, sides.y != 0) {
                 (true, true) => (width / self.width).max(height / self.height),
@@ -100,8 +101,8 @@ impl Placement {
             (width, height) = (self.width * scale, self.height * scale);
         }
         let (width, height) = (width.max(MIN_SIDE), height.max(MIN_SIDE));
-        let shift_x = if sides.x != 0 { direction(reach_x, sides.x) * width / 2.0 } else { 0.0 };
-        let shift_y = if sides.y != 0 { direction(reach_y, sides.y) * height / 2.0 } else { 0.0 };
+        let shift_x = if sides.x != 0 && !from_center { direction(reach_x, sides.x) * width / 2.0 } else { 0.0 };
+        let shift_y = if sides.y != 0 && !from_center { direction(reach_y, sides.y) * height / 2.0 } else { 0.0 };
         let center = FPoint::new(anchor.x + ex.x * shift_x + ey.x * shift_y, anchor.y + ex.y * shift_x + ey.y * shift_y);
         Self { center, width, height, angle: self.angle }
     }
@@ -415,6 +416,13 @@ pub fn render_quad(source: &Raster, plane: &Raster, quad: &Quad, resample: Resam
     Some(Placed { pixels, selection })
 }
 
+/// The selection mask as it looks after being stretched into `quad` (perspective), without touching any pixels.
+pub fn warp_selection(mask: &Selection, quad: &Quad, resample: Resample) -> Option<Selection> {
+    let plane = coverage_plane(mask);
+    let source = Raster::transparent(plane.width(), plane.height());
+    render_quad(&source, &plane, quad, resample).map(|placed| placed.selection)
+}
+
 fn rotsprite_zoom(layer: &Layer) -> u32 {
     let area = layer.width() as u64 * layer.height() as u64;
     [8, 4, 2].iter().zip(ROTSPRITE_MAX_AREA.iter().rev()).find(|(_, max)| area <= **max).map_or(1, |(zoom, _)| *zoom)
@@ -609,7 +617,7 @@ mod tests {
     fn dragging_a_side_keeps_the_opposite_side_even_when_rotated() {
         let start = placement(10.0, 10.0, 40.0, 20.0, std::f32::consts::FRAC_PI_2);
         let west = start.point(0.0, 0.5);
-        let dragged = start.dragged(Sides { x: 1, y: 0 }, start.point(2.0, 0.5), false);
+        let dragged = start.dragged(Sides { x: 1, y: 0 }, start.point(2.0, 0.5), false, false);
         let kept = dragged.point(0.0, 0.5);
         assert!((kept.x - west.x).abs() < 1e-3 && (kept.y - west.y).abs() < 1e-3);
         assert!((dragged.width - 80.0).abs() < 1e-3 && (dragged.height - 20.0).abs() < 1e-3);

@@ -57,7 +57,8 @@ fn apply_lcd_pixel(pixel: Rgba, color: Rgba, channels: [u8; 3], selection: u8) -
     [mixed(0), mixed(1), mixed(2), OPAQUE]
 }
 
-pub const MAX_SIDE: u32 = 8192;
+pub const MAX_SIDE: u32 = 16384;
+pub const LARGE_SIDE: u32 = 8192;
 const FULL_COVERAGE: u8 = u8::MAX;
 const OPAQUE: u8 = u8::MAX;
 const ERASE_MASK: Rgba = [0, 0, 0, 255];
@@ -794,7 +795,7 @@ impl Document {
         self.modify_active_layer(kind, area, |_, _, pixel, coverage| lerp_premultiplied(pixel, f(pixel), coverage))
     }
 
-    pub(crate) fn selection_or_canvas(&self) -> IRect {
+    pub fn selection_or_canvas(&self) -> IRect {
         self.selection.as_deref().map_or(self.bounds(), Selection::bounds)
     }
 

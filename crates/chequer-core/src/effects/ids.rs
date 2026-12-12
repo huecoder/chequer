@@ -21,6 +21,7 @@ pub const POLAR_INVERSION: EffectId = EffectId::new("polar_inversion");
 pub const TILE_REFLECTION: EffectId = EffectId::new("tile_reflection");
 pub const TWIST: EffectId = EffectId::new("twist");
 pub const DROP_SHADOW: EffectId = EffectId::new("drop_shadow");
+pub const CENTER_CONTENT: EffectId = EffectId::new("center_content");
 pub const BOKEH_BLUR: EffectId = EffectId::new("bokeh_blur");
 pub const FRAGMENT_BLUR: EffectId = EffectId::new("fragment_blur");
 pub const GAUSSIAN_BLUR: EffectId = EffectId::new("gaussian_blur");

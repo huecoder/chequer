@@ -144,16 +144,37 @@ pub fn hits_pivot(pivot: Pos2, pointer: Pos2) -> bool {
     pivot.distance(pointer) <= PIVOT_RADIUS + PIVOT_HIT_MARGIN
 }
 
-pub fn drag_frame(start: Frame, handle: Handle, pointer: FPoint, proportional: bool) -> Frame {
+pub fn drag_frame(start: Frame, handle: Handle, pointer: FPoint, proportional: bool, from_center: bool) -> Frame {
     let mut frame = start;
+    let (center_x, center_y) = ((start.x0 + start.x1) / 2.0, (start.y0 + start.y1) / 2.0);
     match handle.sides().x {
-        -1 => frame.x0 = pointer.x,
-        1 => frame.x1 = pointer.x,
+        -1 => {
+            frame.x0 = pointer.x;
+            if from_center {
+                frame.x1 = 2.0 * center_x - pointer.x;
+            }
+        }
+        1 => {
+            frame.x1 = pointer.x;
+            if from_center {
+                frame.x0 = 2.0 * center_x - pointer.x;
+            }
+        }
         _ => {}
     }
     match handle.sides().y {
-        -1 => frame.y0 = pointer.y,
-        1 => frame.y1 = pointer.y,
+        -1 => {
+            frame.y0 = pointer.y;
+            if from_center {
+                frame.y1 = 2.0 * center_y - pointer.y;
+            }
+        }
+        1 => {
+            frame.y1 = pointer.y;
+            if from_center {
+                frame.y0 = 2.0 * center_y - pointer.y;
+            }
+        }
         _ => {}
     }
     if !proportional || start.width() <= 0.0 || start.height() <= 0.0 {
@@ -162,6 +183,10 @@ pub fn drag_frame(start: Frame, handle: Handle, pointer: FPoint, proportional: b
     let (scale_x, scale_y) = (frame.width().abs() / start.width(), frame.height().abs() / start.height());
     if handle.is_corner() {
         let scale = scale_x.max(scale_y);
+        if from_center {
+            let (half_width, half_height) = (start.width() * scale / 2.0, start.height() * scale / 2.0);
+            return Frame { x0: center_x - half_width, x1: center_x + half_width, y0: center_y - half_height, y1: center_y + half_height };
+        }
         let (width, height) = (start.width() * scale, start.height() * scale);
         let (anchor_x, anchor_y) = (if handle.sides().x < 0 { start.x1 } else { start.x0 }, if handle.sides().y < 0 { start.y1 } else { start.y0 });
         let (sign_x, sign_y) = (if handle.sides().x < 0 { -1.0 } else { 1.0 }, if handle.sides().y < 0 { -1.0 } else { 1.0 });
@@ -317,22 +342,22 @@ mod tests {
     #[test]
     fn dragging_an_edge_handle_moves_only_that_side() {
         let start = frame(10.0, 10.0, 50.0, 30.0);
-        let moved = drag_frame(start, Handle::East, FPoint::new(80.0, 99.0), false);
+        let moved = drag_frame(start, Handle::East, FPoint::new(80.0, 99.0), false, false);
         assert_eq!(moved, frame(10.0, 10.0, 80.0, 30.0));
-        let moved = drag_frame(start, Handle::North, FPoint::new(99.0, 0.0), false);
+        let moved = drag_frame(start, Handle::North, FPoint::new(99.0, 0.0), false, false);
         assert_eq!(moved, frame(10.0, 0.0, 50.0, 30.0));
     }
 
     #[test]
     fn dragging_a_corner_moves_both_sides_and_keeps_the_opposite_corner() {
-        let moved = drag_frame(frame(10.0, 10.0, 50.0, 30.0), Handle::NorthWest, FPoint::new(0.0, 5.0), false);
+        let moved = drag_frame(frame(10.0, 10.0, 50.0, 30.0), Handle::NorthWest, FPoint::new(0.0, 5.0), false, false);
         assert_eq!(moved, frame(0.0, 5.0, 50.0, 30.0));
     }
 
     #[test]
     fn shift_keeps_proportions_at_a_corner() {
         let start = frame(0.0, 0.0, 40.0, 20.0);
-        let moved = drag_frame(start, Handle::SouthEast, FPoint::new(80.0, 25.0), true);
+        let moved = drag_frame(start, Handle::SouthEast, FPoint::new(80.0, 25.0), true, false);
         assert_eq!((moved.width(), moved.height()), (80.0, 40.0));
         assert_eq!((moved.x0, moved.y0), (0.0, 0.0));
     }
@@ -340,7 +365,7 @@ mod tests {
     #[test]
     fn shift_on_an_edge_grows_the_other_axis_from_its_middle() {
         let start = frame(0.0, 0.0, 40.0, 20.0);
-        let moved = drag_frame(start, Handle::East, FPoint::new(80.0, 0.0), true);
+        let moved = drag_frame(start, Handle::East, FPoint::new(80.0, 0.0), true, false);
         assert_eq!((moved.width(), moved.height()), (80.0, 40.0));
         assert_eq!(((moved.y0 + moved.y1) / 2.0, moved.x0), (10.0, 0.0));
     }

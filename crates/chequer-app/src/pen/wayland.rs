@@ -198,6 +198,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        state.shared.stamp();
         match event {
             zwp_tablet_tool_v2::Event::Pressure { pressure } => {
                 let normalized = pressure as f32 / MAX_RAW_PRESSURE;
@@ -214,7 +215,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for State {
             zwp_tablet_tool_v2::Event::Down { .. } => {
                 state.shared.down.store(true, Ordering::Relaxed)
             }
-            zwp_tablet_tool_v2::Event::Up | zwp_tablet_tool_v2::Event::ProximityOut => {
+            zwp_tablet_tool_v2::Event::Up | zwp_tablet_tool_v2::Event::ProximityIn { .. } | zwp_tablet_tool_v2::Event::ProximityOut | zwp_tablet_tool_v2::Event::Removed => {
                 state.shared.down.store(false, Ordering::Relaxed)
             }
             _ => {}

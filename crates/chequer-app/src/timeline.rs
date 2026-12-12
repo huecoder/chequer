@@ -875,7 +875,7 @@ impl App {
             return;
         }
         let now = ctx.input(|input| input.time);
-        let editing = self.has_pending() || !matches!(self.tab().gesture, Gesture::None | Gesture::Pan { .. } | Gesture::ZoomDrag { .. } | Gesture::Pick { .. });
+        let editing = self.has_pending() || !matches!(self.tab().gesture, Gesture::None | Gesture::Pan { .. } | Gesture::ZoomDrag { .. } | Gesture::Pick { .. } | Gesture::BrushSize { .. });
         let doc = &self.tab().doc;
         let interrupted = editing || doc.revision() != self.timeline.playing_revision || doc.frame_count() < 2;
         if interrupted {

@@ -21,7 +21,6 @@ const ZOOM_STEP_RATIO: f32 = 1.12;
 const ZOOM_ANCHOR_SNAP: f32 = 0.02;
 const ZOOM_MIN_PERCENT: f32 = 1.0;
 const ZOOM_LEVEL_EPSILON: f32 = 1.001;
-pub const TAB_THUMB_SIZE: u32 = 52;
 pub const LAYER_THUMB_SIZE: u32 = 32;
 const FIT_PADDING: f32 = 24.0;
 const SCROLL_MARGIN_RATIO: f32 = 1.5;
@@ -210,6 +209,7 @@ pub struct DocTab {
     full_refresh: bool,
     shown_frame: usize,
     thumb: Option<((u64, usize), TextureHandle)>,
+    thumb_side: u32,
     layer_thumbs: Option<((u64, usize), Vec<TextureHandle>)>,
     timeline_cache: Option<crate::timeline::TimelineCache>,
     onion: Option<crate::timeline::OnionCache>,
@@ -241,6 +241,7 @@ impl DocTab {
             full_refresh: true,
             shown_frame: 0,
             thumb: None,
+            thumb_side: 0,
             layer_thumbs: None,
             timeline_cache: None,
             onion: None,
@@ -352,10 +353,11 @@ impl DocTab {
         (self.doc.revision(), self.doc.current_frame())
     }
 
-    pub fn tab_thumbnail(&mut self, ctx: &Context) -> egui::TextureId {
+    pub fn tab_thumbnail(&mut self, ctx: &Context, side: u32) -> egui::TextureId {
         let stamp = self.content_stamp();
-        if self.thumb.as_ref().is_none_or(|(known, _)| *known != stamp) {
-            let image = to_color_image(&self.doc.thumbnail(TAB_THUMB_SIZE));
+        if self.thumb_side != side || self.thumb.as_ref().is_none_or(|(known, _)| *known != stamp) {
+            self.thumb_side = side;
+            let image = to_color_image(&self.doc.thumbnail(side));
             self.thumb = Some((stamp, ctx.load_texture("tab-thumb", image, TextureOptions::NEAREST)));
         }
         self.thumb.as_ref().map(|(_, t)| t.id()).expect("миниатюра создана выше")

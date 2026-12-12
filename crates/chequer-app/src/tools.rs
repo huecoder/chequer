@@ -169,6 +169,10 @@ impl Tool {
         matches!(self, Tool::RectSelect | Tool::EllipseSelect | Tool::Lasso | Tool::MagicWand)
     }
 
+    pub fn is_move_tool(self) -> bool {
+        matches!(self, Tool::MovePixels | Tool::MoveSelection)
+    }
+
     pub fn uses_brush_size(self) -> bool {
         matches!(self, Tool::Brush | Tool::Eraser | Tool::CloneStamp | Tool::Line | Tool::Shapes)
     }
@@ -325,9 +329,13 @@ pub struct ToolOptions {
     pub brush: Arc<Brush>,
     pub eraser_brush: Arc<Brush>,
     pub size: f32,
+    pub eraser_size: f32,
     pub antialias: bool,
     pub pixel_perfect: bool,
     pub smooth_path: bool,
+    pub smooth_pencil: bool,
+    pub smooth_eraser: bool,
+    pub smooth_clone: bool,
     pub blend: BlendMode,
     pub tolerance: f32,
     pub flood_global: bool,
@@ -365,9 +373,13 @@ impl Default for ToolOptions {
             brush: Arc::default(),
             eraser_brush: Arc::default(),
             size: 2.0,
+            eraser_size: 2.0,
             antialias: true,
             pixel_perfect: true,
             smooth_path: false,
+            smooth_pencil: false,
+            smooth_eraser: false,
+            smooth_clone: false,
             blend: BlendMode::Normal,
             tolerance: 0.5,
             flood_global: false,
@@ -392,8 +404,35 @@ impl Default for ToolOptions {
 }
 
 impl ToolOptions {
-    pub fn adjust_size(&mut self, delta: f32) {
-        self.size = (self.size + delta).clamp(BRUSH_SIZE_MIN, BRUSH_SIZE_MAX);
+    pub fn adjust_size(&mut self, tool: Tool, delta: f32) {
+        let size = self.size_for_mut(tool);
+        *size = (*size + delta).clamp(BRUSH_SIZE_MIN, BRUSH_SIZE_MAX);
+    }
+
+    pub fn size_for(&self, tool: Tool) -> f32 {
+        if tool == Tool::Eraser { self.eraser_size } else { self.size }
+    }
+
+    pub fn size_for_mut(&mut self, tool: Tool) -> &mut f32 {
+        if tool == Tool::Eraser { &mut self.eraser_size } else { &mut self.size }
+    }
+
+    pub fn smooth_for(&self, tool: Tool) -> bool {
+        match tool {
+            Tool::Pencil => self.smooth_pencil,
+            Tool::Eraser => self.smooth_eraser,
+            Tool::CloneStamp => self.smooth_clone,
+            _ => self.smooth_path,
+        }
+    }
+
+    pub fn smooth_for_mut(&mut self, tool: Tool) -> &mut bool {
+        match tool {
+            Tool::Pencil => &mut self.smooth_pencil,
+            Tool::Eraser => &mut self.smooth_eraser,
+            Tool::CloneStamp => &mut self.smooth_clone,
+            _ => &mut self.smooth_path,
+        }
     }
 
     pub fn shape_colors(&self, primary: Rgba, secondary: Rgba) -> (Option<Rgba>, Option<Rgba>) {

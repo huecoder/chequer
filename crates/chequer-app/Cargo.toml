@@ -15,6 +15,28 @@ crate-type = ["cdylib", "rlib"]
 name = "chequer"
 path = "src/main.rs"
 
+[package.metadata.generate-rpm]
+assets = [
+    { source = "../../target/release/chequer", dest = "/usr/bin/chequer", mode = "755" },
+    { source = "../../packaging/linux/chequer.desktop", dest = "/usr/share/applications/chequer.desktop", mode = "644" },
+    { source = "../../packaging/linux/chequer-mime.xml", dest = "/usr/share/mime/packages/chequer.xml", mode = "644" },
+    { source = "assets/icon/chequer-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-24.png", dest = "/usr/share/icons/hicolor/24x24/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/chequer.png", mode = "644" },
+    { source = "assets/icon/chequer-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/chequer.png", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+"libasound.so.2()(64bit)" = "*"
+"libvulkan.so.1()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
 chequer-core = { path = "../chequer-core" }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard", "links"] }
@@ -28,6 +50,8 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "s
 arboard = { version = "3", features = ["wayland-data-control"] }
 rfd = "0.16"
 raw-window-handle = "0.6"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+serde_json = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }

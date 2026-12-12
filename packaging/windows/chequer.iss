@@ -1,5 +1,5 @@
 #define AppName "Chequer"
-#define AppVersion "0.5.0"
+#define AppVersion "0.6.0"
 #define AppExe "chequer.exe"
 #define ProgId "Chequer.Image"
 
@@ -27,6 +27,7 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 [Registry]
 Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "Chequer image"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe},0"
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueData: "{{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}"
 Root: HKA; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".png"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".jpg"; ValueData: ""

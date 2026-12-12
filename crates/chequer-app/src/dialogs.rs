@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use chequer_core::chq::{self, WriteMode};
-use chequer_core::document::{Anchor, Document, LayerProps, MAX_SIDE, Resample};
+use chequer_core::document::{Anchor, Document, LayerProps, Resample};
 use chequer_core::io::{
     JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, PngColor, PngCompression, SaveOptions, decode,
 };
@@ -14,7 +14,7 @@ use chequer_core::raster::Raster;
 use eframe::egui::{self, Align, Color32, Context, Id, Layout, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2, vec2};
 
 use crate::metrics::{FORM_GRID_SPACING, GAP_ROW, GAP_TIGHT, GRID_SPACING_TIGHT};
-use crate::app::{APP_NAME, APP_VERSION, App, Command};
+use crate::app::{APP_NAME, AfterSelect, APP_VERSION, App, Command};
 use crate::app::SystemFonts;
 use crate::fonts::FontChoice;
 use crate::i18n::{Lang, Text, set_lang, t};
@@ -44,7 +44,7 @@ const CHOICE_BUTTON_WIDTH: f32 = 220.0;
 const PNG_COLOR_COMBO_WIDTH: f32 = 250.0;
 const FPS_FIELD_WIDTH: f32 = 56.0;
 const PIXEL_FIELD: DragSpec = DragSpec { speed: 1.0, suffix: " px", max_decimals: None, wheel_step: 1.0 };
-const SAVE_EXTENSIONS: [&str; 10] = ["chq", "png", "jpg", "bmp", "tga", "gif", "webp", "tif", "ico", "ora"];
+pub(crate) const SAVE_EXTENSIONS: [&str; 10] = ["chq", "png", "jpg", "bmp", "tga", "gif", "webp", "tif", "ico", "ora"];
 const THEME_COMBO_WIDTH: f32 = 220.0;
 const GESTURE_MODE_COMBO_WIDTH: f32 = 220.0;
 const SETTINGS_LABEL_WIDTH: f32 = 190.0;
@@ -90,14 +90,16 @@ pub enum SettingsTab {
     General,
     Interface,
     Gestures,
+    Tools,
     Themes,
 }
 
 impl SettingsTab {
-    const ALL: [(SettingsTab, Text); 4] = [
+    const ALL: [(SettingsTab, Text); 5] = [
         (SettingsTab::General, Text::SettingsGeneral),
         (SettingsTab::Interface, Text::SettingsInterface),
         (SettingsTab::Gestures, Text::SettingsGestures),
+        (SettingsTab::Tools, Text::SettingsTools),
         (SettingsTab::Themes, Text::SettingsThemes),
     ];
 }
@@ -110,6 +112,7 @@ pub struct ThemeOptionsDialog {
 
 pub enum Dialog {
     New(NewImageDialog),
+    Export(Box<crate::export_dialog::ExportDialog>),
     Resize(SizeDialog),
     CanvasSize(SizeDialog),
     LayerProps { index: usize, props: LayerProps, original: LayerProps },
@@ -119,6 +122,7 @@ pub enum Dialog {
     Confirm { tab: usize, action: ConfirmAction },
     FlattenWarning { tab: usize, path: PathBuf, options: SaveOptions, then: Option<ConfirmAction> },
     About,
+    Update(Box<crate::update::UpdateDialog>),
     Welcome,
     FontPicker(crate::font_picker::FontPickerDialog),
     Brushes(crate::brush_dialog::BrushDialog),
@@ -127,12 +131,13 @@ pub enum Dialog {
     ThemeOptions(ThemeOptionsDialog),
     Animation { fps: u32 },
     Error(String),
+    Notice(String),
 }
 
 impl Dialog {
     fn modal_spec(&self) -> ModalSpec {
         match self {
-            Dialog::SaveConfig(_) => ModalSpec::default().width(SAVE_DIALOG_WIDTH),
+            Dialog::SaveConfig(_) | Dialog::Export(_) => ModalSpec::default().width(SAVE_DIALOG_WIDTH),
             Dialog::FontPicker(_) => ModalSpec::default().width(FONT_PICKER_WIDTH),
             Dialog::Brushes(_) => ModalSpec::default().width(crate::brush_dialog::BRUSH_DIALOG_WIDTH).unscrolled(),
             Dialog::Settings(_) => ModalSpec::default().width(SETTINGS_WIDTH),
@@ -171,15 +176,15 @@ impl SizeFields {
     fn show(&mut self, ui: &mut Ui, skin: &skin::Skin) {
         egui::Grid::new("size-fields").num_columns(2).spacing(FORM_GRID_SPACING).show(ui, |ui| {
             ui.label(t(Text::Width));
-            let width_changed = drag_value(ui, skin, &mut self.width, 1..=MAX_SIDE, Vec2::ZERO, &PIXEL_FIELD).changed();
+            let width_changed = drag_value(ui, skin, &mut self.width, 1..=crate::side_limit(), Vec2::ZERO, &PIXEL_FIELD).changed();
             ui.end_row();
             ui.label(t(Text::Height));
-            let height_changed = drag_value(ui, skin, &mut self.height, 1..=MAX_SIDE, Vec2::ZERO, &PIXEL_FIELD).changed();
+            let height_changed = drag_value(ui, skin, &mut self.height, 1..=crate::side_limit(), Vec2::ZERO, &PIXEL_FIELD).changed();
             ui.end_row();
             if self.keep_aspect && width_changed {
-                self.height = ((self.width as f32 / self.ratio).round() as u32).clamp(1, MAX_SIDE);
+                self.height = ((self.width as f32 / self.ratio).round() as u32).clamp(1, crate::side_limit());
             } else if self.keep_aspect && height_changed {
-                self.width = ((self.height as f32 * self.ratio).round() as u32).clamp(1, MAX_SIDE);
+                self.width = ((self.height as f32 * self.ratio).round() as u32).clamp(1, crate::side_limit());
             }
         });
         if ui.checkbox(&mut self.keep_aspect, t(Text::KeepAspect)).changed() && self.keep_aspect {
@@ -351,6 +356,7 @@ impl App {
                     keep_open = self.layer_dialog(ui, skin, *index, props, original)
                 }
                 Dialog::SaveConfig(d) => keep_open = self.save_dialog(ui, ctx, skin, d),
+                Dialog::Export(d) => keep_open = self.export_dialog(ui, ctx, skin, d),
                 Dialog::PasteTooBig {
                     raster,
                     new_layer,
@@ -365,13 +371,15 @@ impl App {
                 }
                 Dialog::Animation { fps } => keep_open = self.animation_dialog(ui, skin, fps),
                 Dialog::About => keep_open = self.about_dialog(ui, skin),
+                Dialog::Update(d) => keep_open = self.update_dialog(ui, ctx, skin, d),
                 Dialog::Welcome => keep_open = self.welcome_dialog(ui, ctx, skin),
                 Dialog::FontPicker(d) => keep_open = self.font_picker_dialog(ui, skin, d),
                 Dialog::Brushes(d) => keep_open = self.brush_dialog(ui, skin, d),
                 Dialog::Settings(tab) => keep_open = self.settings_dialog(ui, skin, tab),
                 Dialog::ColorPicker { from_settings } => keep_open = self.color_picker_dialog(ui, ctx, skin, *from_settings),
                 Dialog::ThemeOptions(d) => keep_open = self.theme_options_dialog(ui, skin, d),
-                Dialog::Error(message) => keep_open = self.error_dialog(ui, skin, message),
+                Dialog::Error(message) => keep_open = self.error_dialog(ui, skin, message, Text::ErrorTitle),
+                Dialog::Notice(message) => keep_open = self.error_dialog(ui, skin, message, Text::NoticeTitle),
             }
         });
         keep_open && !(matches!(dialog, Dialog::Welcome) && !self.tabs.is_empty() && (keys.cancel || modal.should_close()))
@@ -670,8 +678,10 @@ impl App {
             SettingsTab::General => self.general_settings(ui, skin),
             SettingsTab::Interface => self.interface_settings(ui, skin),
             SettingsTab::Gestures => self.gesture_settings(ui, skin),
+            SettingsTab::Tools => self.tool_settings(ui, skin),
             SettingsTab::Themes => self.theme_list_settings(ui, skin),
         }).with_fx(ui, skin::theme().window);
+        self.apply_theme(ui.ctx());
         let pending_id = ui.scope_id().with(PENDING_RESET_KEY);
         let mut pending: Option<SettingsReset> = ui.data(|data| data.get_temp(pending_id)).flatten();
         if let Some(scope) = pending {
@@ -706,9 +716,43 @@ impl App {
             SettingsReset::Tab(tab) => self.settings.reset_tab(tab),
             SettingsReset::All => self.settings = crate::app::Settings::default(),
         }
+        if matches!(scope, SettingsReset::All | SettingsReset::Tab(SettingsTab::Tools)) {
+            crate::config::clear_tool_defaults();
+            self.tool_defaults = None;
+        }
         set_lang(self.settings.lang);
         self.apply_theme(ctx);
         crate::config::save(&self.settings);
+    }
+
+    fn tool_settings(&mut self, ui: &mut Ui, skin: &skin::Skin) {
+        settings_group(ui, t(Text::GroupToolStart), |ui| {
+            form_row(ui, t(Text::AfterSelect), |ui| {
+                let options = [(AfterSelect::Stay, t(Text::AfterSelectStay)), (AfterSelect::MovePixels, t(Text::HintMovePixels)), (AfterSelect::MoveSelection, t(Text::HintMoveSelection))];
+                choice_combo(ui, skin, "after-select", COMBO_WIDTH, &mut self.settings.after_select, &options);
+            });
+            ui.label(egui::RichText::new(t(Text::AfterSelectHint)).color(skin::theme().ink_dim).small());
+            form_row(ui, t(Text::ToolsStartFixed), |ui| ui.checkbox(&mut self.settings.tools_start_fixed, "").on_hover_text(t(Text::ToolsStartFixedHint)));
+            form_row(ui, t(Text::ToolsSavedValues), |ui| {
+                if text_button(ui, skin, t(Text::ToolsFromToolbar)).clicked() {
+                    let text = crate::config::tool_options_text(&self.options);
+                    crate::config::save_tool_defaults(&text);
+                    self.tool_defaults = Some(text);
+                }
+                if self.tool_defaults.is_some() && text_button(ui, skin, t(Text::ToolsForget)).clicked() {
+                    crate::config::clear_tool_defaults();
+                    self.tool_defaults = None;
+                }
+            });
+            let summary = match &self.tool_defaults {
+                Some(text) => {
+                    let value = |key| crate::config::tool_text_value(text, key).unwrap_or("-");
+                    format!("{} {} / {} {} / {} {}", t(Text::ToolsBrushSize), value("size"), t(Text::ToolsEraserSize), value("eraser_size"), t(Text::ToolsTolerance), value("tolerance"))
+                }
+                None => t(Text::ToolsNothingSaved).to_owned(),
+            };
+            ui.label(egui::RichText::new(summary).color(skin::theme().ink_dim).small());
+        });
     }
 
     fn color_picker_dialog(&mut self, ui: &mut Ui, ctx: &Context, skin: &skin::Skin, from_settings: bool) -> bool {
@@ -776,6 +820,7 @@ impl App {
             });
         });
         settings_group(ui, t(Text::GroupApp), |ui| {
+            form_row(ui, t(Text::CheckUpdates), |ui| ui.checkbox(&mut self.settings.check_updates, "").on_hover_text(t(Text::CheckUpdatesHint)));
             form_row(ui, t(Text::AboutDetails), |ui| {
                 if text_button(ui, skin, t(Text::About)).clicked() {
                     self.dialog = Some(Dialog::About);
@@ -944,6 +989,7 @@ impl App {
             skin::set_theme(theme);
             skin::apply_style(ctx);
         }
+        skin::sync_window_theme(ctx);
         if icons_dir != self.applied_icons || ink_changed {
             self.skin = std::sync::Arc::new(self.skin.with_icons(ctx, icons_dir.as_deref()));
             self.applied_icons = icons_dir;
@@ -1129,8 +1175,8 @@ impl App {
         !ok
     }
 
-    fn error_dialog(&mut self, ui: &mut Ui, skin: &skin::Skin, message: &str) -> bool {
-        title_bar(ui, t(Text::ErrorTitle));
+    fn error_dialog(&mut self, ui: &mut Ui, skin: &skin::Skin, message: &str, title: Text) -> bool {
+        title_bar(ui, t(title));
         ui.label(message);
         let (ok, _) = ok_cancel_single(ui, skin);
         !ok
@@ -1207,7 +1253,7 @@ fn ok_cancel_single(ui: &mut Ui, skin: &skin::Skin) -> (bool, bool) {
     (ok || keys.accept || keys.cancel, false)
 }
 
-fn format_options(ui: &mut Ui, skin: &skin::Skin, options: &mut SaveOptions) {
+pub(crate) fn format_options(ui: &mut Ui, skin: &skin::Skin, options: &mut SaveOptions) {
     match options {
         SaveOptions::Png { color, compression } => {
             ui.horizontal(|ui| {
@@ -1248,7 +1294,7 @@ fn format_options(ui: &mut Ui, skin: &skin::Skin, options: &mut SaveOptions) {
     }
 }
 
-fn form_row<R>(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn form_row<R>(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(SETTINGS_LABEL_WIDTH, SLIDER_ROW_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
             ui.add(egui::Label::new(label).truncate());
@@ -1262,7 +1308,7 @@ fn form_slider<N: egui::emath::Numeric>(ui: &mut Ui, skin: &skin::Skin, label: &
     form_row(ui, label, |ui| slider_with_number(ui, skin, value, range, step, NumberFormat::WHOLE))
 }
 
-fn extension_label(extension: &str) -> &'static str {
+pub(crate) fn extension_label(extension: &str) -> &'static str {
     match extension {
         "png" => "PNG",
         "jpg" => "JPG",

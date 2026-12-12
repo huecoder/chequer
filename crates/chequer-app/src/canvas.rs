@@ -32,6 +32,7 @@ use crate::trackpad::{GestureEvent, SwipeDirection, TrackpadMode};
 use crate::view::{DocTab, Fit};
 
 const LINE_HIT_DISTANCE: f32 = 6.0;
+const BRUSH_DRAG_POINTS_PER_DOUBLING: f32 = 120.0;
 const MIN_LINE_POINTS: usize = 2;
 const POINT_DOUBLE_PRESS: Duration = Duration::from_millis(400);
 const GRID_MIN_ZOOM: f32 = 4.0;
@@ -45,6 +46,8 @@ const TOUCHPAD_POINTS_PER_ZOOM_STEP: f32 = 40.0;
 const PINCH_LOG_PER_ZOOM_STEP: f32 = 0.18;
 const LONG_PRESS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const LASSO_MIN_STEP: f32 = 0.5;
+const EDGE_SCROLL_BAND: f32 = 40.0;
+const EDGE_SCROLL_POINTS_PER_SECOND: f32 = 1200.0;
 const ELLIPSE_SEGMENTS: usize = 96;
 const MIN_LASSO_POINTS: usize = 3;
 const DOCUMENT_SHADOW_OFFSET: f32 = 3.0;
@@ -230,7 +233,7 @@ impl ShapeSession {
             Some(Axis::Second) => 1,
             None => 0,
         };
-        let resized = start.dragged(Sides { x: side(nub.x), y: side(nub.y) }, pointer, proportional);
+        let resized = start.dragged(Sides { x: side(nub.x), y: side(nub.y) }, pointer, proportional, false);
         let half = FPoint::new(resized.width / 2.0, resized.height / 2.0);
         self.p0 = FPoint::new(resized.center.x - half.x, resized.center.y - half.y);
         self.p1 = FPoint::new(resized.center.x + half.x, resized.center.y + half.y);
@@ -275,8 +278,24 @@ pub enum ShapeOp {
     Extend(FPoint),
 }
 
+impl Gesture {
+    fn scrolls_at_canvas_edge(&self) -> bool {
+        matches!(
+            self,
+            Gesture::Marquee { .. } | Gesture::Lasso { .. } | Gesture::MoveSelection { .. } | Gesture::MovePixels { .. } | Gesture::ResizeSelection { .. } | Gesture::WarpSelection { .. }
+        )
+    }
+}
+
+fn edge_push(position: f32, low: f32, high: f32) -> f32 {
+    let toward_low = ((low + EDGE_SCROLL_BAND - position) / EDGE_SCROLL_BAND).clamp(0.0, 1.0);
+    let toward_high = ((position - (high - EDGE_SCROLL_BAND)) / EDGE_SCROLL_BAND).clamp(0.0, 1.0);
+    toward_high - toward_low
+}
+
 pub enum Gesture {
     None,
+    BrushSize { start_x: f32, start_size: f32, tool: Tool },
     Pan { last: Pos2 },
     Stroke { stroke: ActiveStroke },
     Marquee { ellipse: bool, start: FPoint, current: FPoint, mode: CombineMode, square: bool },
@@ -290,6 +309,7 @@ pub enum Gesture {
     ResizeSelection { handle: Handle, start: Frame, origin: SelectionOrigin, current: SelectionOrigin, before: Option<SharedSelection> },
     ScalePixels { handle: Handle, start: Placement },
     WarpPixels { target: WarpTarget, start: Quad, anchor: FPoint },
+    WarpSelection { target: WarpTarget, start: Quad, anchor: FPoint, source: SharedSelection },
     RotatePixels { start: Placement, drag: RotationDrag },
     RotateWarp { start: Quad, drag: RotationDrag },
     MovePivot,
@@ -324,7 +344,7 @@ fn add_cross(ants: &mut Ants, pos: Pos2, arm: f32) {
 }
 
 fn is_alt_pick(tool: Tool, button: PointerButton, mods: Modifiers) -> bool {
-    mods.alt && !mods.ctrl && matches!(button, PointerButton::Primary | PointerButton::Secondary) && !tool.is_selection_tool()
+    mods.alt && !mods.ctrl && matches!(button, PointerButton::Primary | PointerButton::Secondary) && !tool.is_selection_tool() && !tool.is_move_tool()
 }
 
 pub(crate) fn selection_mode(base: CombineMode, button: PointerButton, mods: Modifiers) -> CombineMode {
@@ -603,7 +623,7 @@ impl App {
 
     fn alt_picks(&self, ctx: &Context) -> bool {
         let mods = ctx.input(|i| i.modifiers);
-        mods.alt && !mods.ctrl && !self.tool.is_selection_tool() && !self.space_down
+        mods.alt && !mods.ctrl && !self.tool.is_selection_tool() && !self.tool.is_move_tool() && !self.space_down
     }
 
     fn set_cursor(&self, ctx: &Context, canvas: Rect, over_canvas: bool, hover: Option<Pos2>) {
@@ -667,10 +687,30 @@ impl App {
         }
         self.flush_pointer_move(canvas, &mut latest_move, mods);
         self.apply_pen_samples(ctx, canvas);
+        self.scroll_at_canvas_edge(ctx, canvas, mods);
         let (any_down, latest) = ctx.input(|i| (if fingers_blocked { self.stylus.pen_is_down() } else { i.pointer.any_down() }, i.pointer.latest_pos()));
         if !any_down && (self.deferred_press.is_some() || !matches!(self.tab().gesture, Gesture::None)) {
             self.pointer_released(canvas, latest.unwrap_or(canvas.center()), mods);
         }
+    }
+
+    fn scroll_at_canvas_edge(&mut self, ctx: &Context, canvas: Rect, mods: Modifiers) {
+        if !self.tab().gesture.scrolls_at_canvas_edge() || !ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let push = vec2(edge_push(pointer.x, canvas.min.x, canvas.max.x), edge_push(pointer.y, canvas.min.y, canvas.max.y));
+        if push == Vec2::ZERO {
+            return;
+        }
+        let tab = self.tab_mut();
+        tab.view.origin -= push * EDGE_SCROLL_POINTS_PER_SECOND * ctx.input(|i| i.stable_dt);
+        let (width, height) = (tab.doc.width(), tab.doc.height());
+        tab.view.constrain(canvas, width, height);
+        self.pointer_moved(canvas, pointer, mods);
+        ctx.request_repaint();
     }
 
     fn stroke_fed_by_pen(&self) -> bool {
@@ -717,6 +757,10 @@ impl App {
         if is_alt_pick(self.tool, button, mods) {
             self.pick_color(self.tab().view.screen_to_image(canvas, pos), button);
             self.tab_mut().gesture = Gesture::Pick { button };
+            return;
+        }
+        if mods.shift && !mods.ctrl && !mods.alt && button == PointerButton::Primary && matches!(self.tool, Tool::Brush | Tool::Eraser) {
+            self.tab_mut().gesture = Gesture::BrushSize { start_x: pos.x, start_size: self.options.size_for(self.tool), tool: self.tool };
             return;
         }
         if self.tool != Tool::Line && self.tool != Tool::Shapes {
@@ -806,7 +850,7 @@ impl App {
             }
             Gesture::TextSelect => self.text_selected(image_pos),
             Gesture::Shape(_) => self.shape_dragged(image_pos, mods),
-            Gesture::ResizeSelection { .. } | Gesture::ScalePixels { .. } | Gesture::RotatePixels { .. } | Gesture::RotateWarp { .. } | Gesture::WarpPixels { .. } | Gesture::MovePivot => self.handle_dragged(image_pos, mods),
+            Gesture::ResizeSelection { .. } | Gesture::WarpSelection { .. } | Gesture::ScalePixels { .. } | Gesture::RotatePixels { .. } | Gesture::RotateWarp { .. } | Gesture::WarpPixels { .. } | Gesture::MovePivot => self.handle_dragged(image_pos, mods),
             Gesture::Knob(target) => {
                 let target = *target;
                 self.knob_dragged(target, image_pos, mods);
@@ -814,6 +858,11 @@ impl App {
             Gesture::Pick { button } => {
                 let button = *button;
                 self.pick_color(image_pos, button);
+            }
+            Gesture::BrushSize { start_x, start_size, tool } => {
+                let (start_x, start_size, tool) = (*start_x, *start_size, *tool);
+                let size = start_size * ((pos.x - start_x) / BRUSH_DRAG_POINTS_PER_DOUBLING).exp2();
+                *self.options.size_for_mut(tool) = size.clamp(crate::tools::BRUSH_SIZE_MIN, crate::tools::BRUSH_SIZE_MAX);
             }
             Gesture::Plugin { .. } => self.plugin_tool_moved(image_pos, mods),
         }
@@ -837,10 +886,10 @@ impl App {
             Gesture::MoveSelection { before, .. } => self.tab_mut().doc.finish_selection_move(before),
             Gesture::ZoomDrag { start, current, zoom_out } => self.finish_zoom(canvas, start, current.max(pos), zoom_out),
             Gesture::Shape(_) => self.shape_released(),
-            Gesture::ResizeSelection { .. } => self.handle_released(gesture),
+            Gesture::ResizeSelection { .. } | Gesture::WarpSelection { .. } => self.handle_released(gesture),
             Gesture::Plugin { gesture, button } => self.plugin_tool_released(gesture, button, image_pos, mods),
             Gesture::ScalePixels { .. } | Gesture::RotatePixels { .. } | Gesture::RotateWarp { .. } | Gesture::WarpPixels { .. } => self.finish_scale_pixels(),
-            Gesture::None | Gesture::Pan { .. } | Gesture::MovePixels { .. } | Gesture::MovePivot | Gesture::Knob(_) | Gesture::Pick { .. } | Gesture::TextMove { .. } | Gesture::TextSelect => {}
+            Gesture::None | Gesture::BrushSize { .. } | Gesture::Pan { .. } | Gesture::MovePixels { .. } | Gesture::MovePivot | Gesture::Knob(_) | Gesture::Pick { .. } | Gesture::TextMove { .. } | Gesture::TextSelect => {}
         }
     }
 
@@ -878,7 +927,7 @@ impl App {
         let (kind, history, size, antialias) = match self.tool {
             Tool::CloneStamp => (StrokeKind::CloneFrom(self.tab().clone_offset), HistoryKind::CloneStamp, self.options.size, self.options.antialias),
             Tool::Pencil => (StrokeKind::Pencil, HistoryKind::Pencil, 1.0, false),
-            Tool::Eraser => (StrokeKind::Eraser, HistoryKind::Eraser, self.options.size, self.options.antialias),
+            Tool::Eraser => (StrokeKind::Eraser, HistoryKind::Eraser, self.options.eraser_size, self.options.antialias),
             _ => (StrokeKind::Brush, HistoryKind::Brush, self.options.size, self.options.antialias),
         };
         let params = StrokeParams {
@@ -888,7 +937,7 @@ impl App {
             antialias,
             blend: self.options.blend,
             pixel_perfect: self.options.pixel_perfect,
-            smooth: self.options.smooth_path,
+            smooth: self.options.smooth_for(self.tool),
             wrap: self.tab().view.tiled,
             brush: Arc::clone(self.options.brush_for(self.tool)),
             seed: stroke_seed(),
@@ -1428,7 +1477,7 @@ impl App {
 
     fn add_tool_cursor(&self, ants: &mut Ants, pos: Pos2) {
         let scale = self.tab().view.scale();
-        let diameter = if self.tool == Tool::Pencil { scale } else { self.options.size * scale * self.pressure_size_scale() };
+        let diameter = if self.tool == Tool::Pencil { scale } else { self.options.size_for(self.tool) * scale * self.pressure_size_scale() };
         if diameter < CURSOR_RING_MIN_DIAMETER {
             add_cross(ants, pos, CURSOR_CROSS_ARM);
         } else if self.tool == Tool::Pencil {
@@ -1471,7 +1520,7 @@ impl App {
         match gizmo.corners {
             Some(corners) => {
                 let active_target = match gesture {
-                    Gesture::WarpPixels { target, .. } => Some(*target),
+                    Gesture::WarpPixels { target, .. } | Gesture::WarpSelection { target, .. } => Some(*target),
                     _ => match hit {
                         Some(GizmoHit::Warp(target)) => Some(target),
                         _ => None,

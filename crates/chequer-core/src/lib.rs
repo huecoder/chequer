@@ -18,6 +18,7 @@ pub mod ribbon;
 pub mod registry;
 pub mod sample;
 pub mod selection;
+pub mod sprite_sheet;
 pub mod smoothing;
 pub mod spline;
 pub mod shapes;
