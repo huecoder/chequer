@@ -960,7 +960,7 @@ keyboard_dismissed: false,
             _ => format!("{stem}.{extension}"),
         };
         std::thread::spawn(move || {
-            if let Some(path) = crate::filepicker::new_dialog().set_file_name(name).add_filter(extension.to_uppercase(), &[extension]).save_file() {
+            if let Some(path) = crate::filepicker::new_dialog().set_file_name(name).add_filter(&extension.to_uppercase(), &[extension]).save_file() {
                 let _ = tx.send(FileEvent::ExportPath { tab, path, settings: Box::new(settings) });
                 ctx.request_repaint();
             }
